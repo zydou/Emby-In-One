@@ -1,0 +1,890 @@
+diff --git a/internal/backend/client_profile.go b/internal/backend/client_profile.go
+new file mode 100644
+index 0000000..800658e
+--- /dev/null
++++ b/internal/backend/client_profile.go
+@@ -0,0 +1,108 @@
++package backend
++
++import "net/url"
++
++// Hills-shaped playback for ordinary (non-web) clients on resident Hills
++// upstreams.
++//
++// Resident mode already presents the captured Hills identity headers on every
++// outbound request, but a native player's playback payloads still describe the
++// player: PlaybackInfo carries its own DeviceProfile and options (Lenna's
++// iPhone profile, VidHub's Android profile), and ordinary session events carry
++// client-specific body shapes (RunTimeTicks, NowPlayingQueue, extra keys). An
++// upstream that checks whether a Hills-identified session really behaves like
++// Hills sees the mismatch.
++//
++// For a resident upstream whose fixed identity is the captured Hills client:
++//
++//   - regular PlaybackInfo presents the captured Hills DeviceProfile and the
++//     Hills query (UserId, IsPlayback=true and the X-Emby-* identity
++//     parameters), with client-only top-level/query options removed;
++//   - ordinary Sessions/Playing* events are normalized on the upstream copy
++//     only to the captured Hills body shape (lowercase event names, no
++//     RunTimeTicks/NowPlayingQueue, template defaults for fields the player
++//     omits, and the paused first Playing packet Hills sends). The local copy
++//     keeps the player's values for watch state, slot ownership and activity
++//     accounting.
++//
++// Forced-transcode PlaybackInfo requests, the strict web negotiation
++// (web_profile.go), non-resident upstreams and non-Hills resident identities
++// stay untouched.
++
++// applyHillsClientPlaybackInfo rewrites one ordinary PlaybackInfo instance
++// (body and query are per-instance clones) for a resident Hills upstream. It
++// is a no-op for other clients and for forced-transcode requests.
++func applyHillsClientPlaybackInfo(body map[string]any, query url.Values, client *UpstreamClient) {
++	if body == nil || query == nil || !hillsResidentClient(client) {
++		return
++	}
++	if body["EnableTranscoding"] == true || body["EnableDirectPlay"] == false || body["EnableDirectStream"] == false {
++		return
++	}
++	// Reuse the shared Hills negotiation rewrite for the captured DeviceProfile,
++	// web-only top-level fields and the X-Emby-* identity query parameters.
++	applyHillsWebNegotiation(body, query, client)
++	// A captured Hills PlaybackInfo body carries only DeviceProfile and
++	// UserId. Players add their own options (Enable*/Allow*,
++	// AutoOpenLiveStream, MaxStreamingBitrate, source/track pre-selections).
++	for key := range body {
++		if key != "DeviceProfile" && key != "UserId" {
++			delete(body, key)
++		}
++	}
++	// The captured Hills PlaybackInfo query carries UserId, IsPlayback=true
++	// and the X-Emby-* identity parameters only. Keep the identity parameters
++	// written above; drop the player's own query options.
++	userID := queryValue(query, "UserId")
++	saved := make(map[string]string, 6)
++	for _, key := range []string{
++		"X-Emby-Authorization", "X-Emby-Client", "X-Emby-Client-Version",
++		"X-Emby-Device-Id", "X-Emby-Device-Name", "X-Emby-Language",
++	} {
++		if value := query.Get(key); value != "" {
++			saved[key] = value
++		}
++	}
++	for key := range query {
++		delete(query, key)
++	}
++	if userID != "" {
++		query.Set("UserId", userID)
++	}
++	query.Set("IsPlayback", "true")
++	for key, value := range saved {
++		query.Set(key, value)
++	}
++}
++
++// hillsClientEventFieldAllowed reports whether key belongs to the captured
++// Hills session-event body shape: 19 fields on Playing/Stopped and the same 19
++// plus EventName on Progress.
++func hillsClientEventFieldAllowed(key string) bool {
++	switch key {
++	case "EventName", "AudioStreamIndex", "CanSeek", "IsMuted", "IsPaused",
++		"ItemId", "MaxStreamingBitrate", "MediaSourceId", "PlayMethod", "PlaySessionId",
++		"PlaybackRate", "PlaybackStartTimeTicks", "PlaylistIndex", "PlaylistLength",
++		"PositionTicks", "RepeatMode", "Shuffle", "SubtitleOffset", "SubtitleStreamIndex",
++		"VolumeLevel":
++		return true
++	}
++	return false
++}
++
++// hillsClientSessionBody returns the upstream copy of one ordinary session
++// event normalized to the Hills body shape. The caller keeps using the
++// original body for local bookkeeping.
++func hillsClientSessionBody(body map[string]any, kind playbackEventKind, client *UpstreamClient) map[string]any {
++	if body == nil || !hillsResidentClient(client) {
++		return body
++	}
++	upstream := cloneCatalogRawMap(body)
++	normalizeHillsWebEvent(upstream, kind, client)
++	for key := range upstream {
++		if !hillsClientEventFieldAllowed(key) {
++			delete(upstream, key)
++		}
++	}
++	return upstream
++}
+diff --git a/internal/backend/client_profile_test.go b/internal/backend/client_profile_test.go
+new file mode 100644
+index 0000000..50fa688
+--- /dev/null
++++ b/internal/backend/client_profile_test.go
+@@ -0,0 +1,298 @@
++package backend
++
++import (
++	"net/url"
++	"testing"
++)
++
++func hillsClientEventShapeOK(t *testing.T, body map[string]any, wantKeys int) {
++	t.Helper()
++	if len(body) != wantKeys {
++		t.Fatalf("Hills event body has %d keys, want %d: %v", len(body), wantKeys, body)
++	}
++	for _, key := range []string{
++		"AudioStreamIndex", "CanSeek", "IsMuted", "IsPaused",
++		"ItemId", "MaxStreamingBitrate", "MediaSourceId", "PlayMethod", "PlaySessionId",
++		"PlaybackRate", "PlaybackStartTimeTicks", "PlaylistIndex", "PlaylistLength",
++		"PositionTicks", "RepeatMode", "Shuffle", "SubtitleOffset", "SubtitleStreamIndex",
++		"VolumeLevel",
++	} {
++		if _, present := body[key]; !present {
++			t.Fatalf("Hills event body is missing %s: %v", key, body)
++		}
++	}
++}
++
++func TestApplyHillsClientPlaybackInfoLenna(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := map[string]any{}
++	body["UserId"] = "local-user"
++	body["DeviceProfile"] = map[string]any{"MaxStreamingBitrate": float64(120000000)}
++	body["AllowAudioStreamCopy"] = false
++	body["AllowVideoStreamCopy"] = false
++	body["AutoOpenLiveStream"] = true
++	body["EnableDirectPlay"] = true
++	body["EnableDirectStream"] = true
++	body["EnableTranscoding"] = false
++	body["IsPlayback"] = false
++	body["MaxStreamingBitrate"] = float64(120000000)
++	query := url.Values{}
++	query.Set("UserId", "local-user")
++
++	applyHillsClientPlaybackInfo(body, query, client)
++
++	profile, _ := body["DeviceProfile"].(map[string]any)
++	if profile == nil || profile["MaxStreamingBitrate"] != float64(200000000) {
++		t.Fatalf("DeviceProfile must become the captured Hills one: %v", body["DeviceProfile"])
++	}
++	if subs, _ := profile["SubtitleProfiles"].([]any); len(subs) != 32 {
++		t.Fatalf("Hills DeviceProfile SubtitleProfiles = %v, want 32", len(subs))
++	}
++	if len(body) != 2 || body["UserId"] != "local-user" {
++		t.Fatalf("regular PlaybackInfo body must keep only DeviceProfile and UserId: %v", body)
++	}
++	for _, key := range []string{
++		"AllowAudioStreamCopy", "AllowVideoStreamCopy", "AutoOpenLiveStream",
++		"EnableDirectPlay", "EnableDirectStream", "EnableTranscoding",
++		"IsPlayback", "MaxStreamingBitrate", "MediaSourceId",
++		"AudioStreamIndex", "SubtitleStreamIndex",
++	} {
++		if _, present := body[key]; present {
++			t.Fatalf("client-only body field %s must be dropped: %v", key, body)
++		}
++	}
++	if len(query) != 8 {
++		t.Fatalf("PlaybackInfo query must carry the Hills parameter set: %v", query)
++	}
++	if query.Get("UserId") != "local-user" || query.Get("IsPlayback") != "true" {
++		t.Fatalf("PlaybackInfo query UserId/IsPlayback wrong: %v", query)
++	}
++	if query.Get("X-Emby-Client") != "Hills Windows" ||
++		query.Get("X-Emby-Client-Version") != "1.7.2" ||
++		query.Get("X-Emby-Device-Id") != "dev-1" ||
++		query.Get("X-Emby-Device-Name") != "Win11" ||
++		query.Get("X-Emby-Language") != "zh-cn" ||
++		query.Get("X-Emby-Authorization") != `Emby Client="Hills Windows", Device="Win11", DeviceId="dev-1", Version="1.7.2"` {
++		t.Fatalf("PlaybackInfo query identity params wrong: %v", query)
++	}
++}
++
++func TestApplyHillsClientPlaybackInfoVidHubDropsClientQuery(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := map[string]any{}
++	body["UserId"] = "local-user"
++	body["DeviceProfile"] = map[string]any{"MaxStreamingBitrate": float64(500000000)}
++	body["EnableTranscoding"] = false
++	query := url.Values{}
++	query.Set("UserId", "local-user")
++	query.Set("AutoOpenLiveStream", "false")
++	query.Set("IsPlayback", "true")
++	query.Set("MaxStreamingBitrate", "500000000")
++	query.Set("StartTimeTicks", "0")
++	query.Set("reqformat", "json")
++	query.Set("X-Emby-Client", "VidHub")
++	query.Set("X-Emby-Device-Id", "vidhub-device")
++
++	applyHillsClientPlaybackInfo(body, query, client)
++
++	if len(body) != 2 {
++		t.Fatalf("regular PlaybackInfo body must keep only DeviceProfile and UserId: %v", body)
++	}
++	if len(query) != 8 {
++		t.Fatalf("PlaybackInfo query must carry the Hills parameter set: %v", query)
++	}
++	if query.Get("X-Emby-Client") != "Hills Windows" || query.Get("X-Emby-Device-Id") != "dev-1" {
++		t.Fatalf("client-supplied query identity must be replaced with the resident Hills identity: %v", query)
++	}
++	for _, key := range []string{"AutoOpenLiveStream", "MaxStreamingBitrate", "StartTimeTicks", "reqformat"} {
++		if query.Has(key) {
++			t.Fatalf("client-only query field %s must be dropped: %v", key, query)
++		}
++	}
++}
++
++func TestApplyHillsClientPlaybackInfoRespectsGuardAndIdentity(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := map[string]any{}
++	body["UserId"] = "local-user"
++	body["DeviceProfile"] = map[string]any{"MaxStreamingBitrate": float64(120000000)}
++	body["EnableTranscoding"] = true
++	query := url.Values{}
++	query.Set("UserId", "local-user")
++	query.Set("AutoOpenLiveStream", "true")
++
++	applyHillsClientPlaybackInfo(body, query, client)
++
++	profile, _ := body["DeviceProfile"].(map[string]any)
++	if profile == nil || profile["MaxStreamingBitrate"] != float64(120000000) {
++		t.Fatalf("forced-transcode request must keep the player profile: %v", body)
++	}
++	if body["EnableTranscoding"] != true || query.Get("AutoOpenLiveStream") != "true" {
++		t.Fatalf("forced-transcode request must stay untouched: body=%v query=%v", body, query)
++	}
++	if query.Has("X-Emby-Client") {
++		t.Fatalf("forced-transcode request must not gain identity params: %v", query)
++	}
++
++	other := webProfileClient(t, "resident", "Emby Theater")
++	body = map[string]any{}
++	body["UserId"] = "local-user"
++	body["DeviceProfile"] = map[string]any{"MaxStreamingBitrate": float64(120000000)}
++	query = url.Values{}
++	query.Set("UserId", "local-user")
++	applyHillsClientPlaybackInfo(body, query, other)
++	if profile, _ := body["DeviceProfile"].(map[string]any); profile == nil || profile["MaxStreamingBitrate"] != float64(120000000) {
++		t.Fatalf("non-Hills resident identity must stay untouched: %v", body)
++	}
++
++	passthrough := webProfileClient(t, "passthrough", "Hills Windows")
++	body = map[string]any{}
++	body["UserId"] = "local-user"
++	body["DeviceProfile"] = map[string]any{"MaxStreamingBitrate": float64(120000000)}
++	query = url.Values{}
++	query.Set("UserId", "local-user")
++	applyHillsClientPlaybackInfo(body, query, passthrough)
++	if profile, _ := body["DeviceProfile"].(map[string]any); profile == nil || profile["MaxStreamingBitrate"] != float64(120000000) {
++		t.Fatalf("passthrough upstream must stay untouched: %v", body)
++	}
++}
++
++func TestHillsClientSessionBodyLennaProgressAtSpeed(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	progress := map[string]any{}
++	progress["CanSeek"] = true
++	progress["EventName"] = "timeupdate"
++	progress["IsMuted"] = false
++	progress["IsPaused"] = false
++	progress["ItemId"] = "779767"
++	progress["MediaSourceId"] = "ms1"
++	progress["PlayMethod"] = "DirectStream"
++	progress["PlaySessionId"] = "ps1"
++	progress["PlaybackRate"] = 1.5
++	progress["PlaylistIndex"] = 0
++	progress["PlaylistLength"] = 1
++	progress["PositionTicks"] = float64(630600000)
++	progress["RepeatMode"] = "RepeatNone"
++	progress["RunTimeTicks"] = float64(27420900000)
++
++	upstream := hillsClientSessionBody(progress, playbackEventProgress, client)
++
++	hillsClientEventShapeOK(t, upstream, 20)
++	if upstream["EventName"] != "timeupdate" || upstream["PlaybackRate"] != 1.5 {
++		t.Fatalf("reported progress values must be preserved: %v", upstream)
++	}
++	if upstream["PositionTicks"] != float64(630600000) || upstream["IsPaused"] != false {
++		t.Fatalf("position and pause state must be preserved: %v", upstream)
++	}
++	if _, present := upstream["RunTimeTicks"]; present {
++		t.Fatalf("RunTimeTicks is not a Hills field: %v", upstream)
++	}
++	if upstream["AudioStreamIndex"] != 0 || upstream["SubtitleStreamIndex"] != -1 ||
++		upstream["MaxStreamingBitrate"] != 140000000 || upstream["PlaybackStartTimeTicks"] != 0 ||
++		upstream["Shuffle"] != false || upstream["SubtitleOffset"] != 0 || upstream["VolumeLevel"] != 100 {
++		t.Fatalf("missing fields must take the Hills template defaults: %v", upstream)
++	}
++	if _, present := progress["AudioStreamIndex"]; present {
++		t.Fatalf("the local body must stay untouched: %v", progress)
++	}
++	if progress["RunTimeTicks"] != float64(27420900000) {
++		t.Fatalf("the local body must keep the player values: %v", progress)
++	}
++}
++
++func TestHillsClientSessionBodyVidHubAndLennaShapes(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++
++	// VidHub Playing: capitalized event bodies, NowPlayingQueue, IsPaused false.
++	playing := map[string]any{}
++	playing["CanSeek"] = true
++	playing["IsMuted"] = false
++	playing["IsPaused"] = false
++	playing["ItemId"] = "779767"
++	playing["MediaSourceId"] = "ms1"
++	playing["NowPlayingQueue"] = []any{map[string]any{"Id": "779767"}}
++	playing["PlayMethod"] = "DirectStream"
++	playing["PlaySessionId"] = "ps1"
++	playing["PlaybackRate"] = 1
++	playing["PlaylistIndex"] = 0
++	playing["PlaylistLength"] = 1
++	playing["PositionTicks"] = float64(0)
++	playing["RepeatMode"] = "RepeatNone"
++
++	started := hillsClientSessionBody(playing, playbackEventStarted, client)
++	hillsClientEventShapeOK(t, started, 19)
++	if started["IsPaused"] != true {
++		t.Fatalf("first Playing packet must report paused like Hills: %v", started)
++	}
++	if _, present := started["NowPlayingQueue"]; present {
++		t.Fatalf("NowPlayingQueue is not a Hills field: %v", started)
++	}
++	if _, present := playing["AudioStreamIndex"]; present {
++		t.Fatalf("the local body must stay untouched: %v", playing)
++	}
++	if _, present := playing["NowPlayingQueue"]; !present {
++		t.Fatalf("the local body must keep its own fields: %v", playing)
++	}
++
++	// VidHub Progress: 'TimeUpdate' and RunTimeTicks must become Hills shape.
++	vidhubProgress := map[string]any{}
++	vidhubProgress["CanSeek"] = true
++	vidhubProgress["EventName"] = "TimeUpdate"
++	vidhubProgress["IsMuted"] = false
++	vidhubProgress["IsPaused"] = false
++	vidhubProgress["ItemId"] = "779767"
++	vidhubProgress["MediaSourceId"] = "ms1"
++	vidhubProgress["PlayMethod"] = "DirectStream"
++	vidhubProgress["PlaySessionId"] = "ps1"
++	vidhubProgress["PlaybackRate"] = 1
++	vidhubProgress["PlaylistIndex"] = 0
++	vidhubProgress["PlaylistLength"] = 1
++	vidhubProgress["PositionTicks"] = float64(150000000)
++	vidhubProgress["RepeatMode"] = "RepeatNone"
++	vidhubProgress["RunTimeTicks"] = float64(55550000000)
++
++	updated := hillsClientSessionBody(vidhubProgress, playbackEventProgress, client)
++	hillsClientEventShapeOK(t, updated, 20)
++	if updated["EventName"] != "timeupdate" {
++		t.Fatalf("EventName must be lowercased like Hills: %v", updated)
++	}
++	if _, present := updated["RunTimeTicks"]; present {
++		t.Fatalf("RunTimeTicks is not a Hills field: %v", updated)
++	}
++
++	// Lenna Stopped: NowPlayingQueue, missing PlayMethod and missing template fields.
++	stopped := map[string]any{}
++	stopped["CanSeek"] = true
++	stopped["IsPaused"] = false
++	stopped["ItemId"] = "779767"
++	stopped["MediaSourceId"] = "ms1"
++	stopped["NowPlayingQueue"] = []any{}
++	stopped["PlaySessionId"] = "ps1"
++	stopped["PlaybackRate"] = 1
++	stopped["PlaylistIndex"] = -1
++	stopped["PlaylistLength"] = 0
++	stopped["PositionTicks"] = float64(7627400000)
++
++	stopBody := hillsClientSessionBody(stopped, playbackEventStopped, client)
++	hillsClientEventShapeOK(t, stopBody, 19)
++	if _, present := stopBody["NowPlayingQueue"]; present {
++		t.Fatalf("NowPlayingQueue is not a Hills field: %v", stopBody)
++	}
++	if stopBody["PlayMethod"] != "DirectStream" || stopBody["PositionTicks"] != float64(7627400000) {
++		t.Fatalf("Stopped must take the Hills defaults and keep the position: %v", stopBody)
++	}
++	if _, present := stopped["PlayMethod"]; present {
++		t.Fatalf("the local Stopped body must stay untouched: %v", stopped)
++	}
++}
++
++func TestHillsClientSessionBodyLeavesOtherUpstreamsAlone(t *testing.T) {
++	passthrough := webProfileClient(t, "passthrough", "Hills Windows")
++	body := map[string]any{}
++	body["EventName"] = "TimeUpdate"
++	body["RunTimeTicks"] = float64(1)
++	upstream := hillsClientSessionBody(body, playbackEventProgress, passthrough)
++	if upstream["EventName"] != "TimeUpdate" || upstream["RunTimeTicks"] != float64(1) {
++		t.Fatalf("non-resident upstream must receive the unchanged body: %v", upstream)
++	}
++}
+diff --git a/internal/backend/playback_fanout.go b/internal/backend/playback_fanout.go
+index b61e90b..b64b9a4 100644
+--- a/internal/backend/playback_fanout.go
++++ b/internal/backend/playback_fanout.go
+@@ -98,6 +98,17 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
+ 				instBody = map[string]any{}
+ 			}
+ 			instBody["UserId"] = inst.Client.clientUserID()
++			if strict {
++				// Strict web negotiation on a resident Hills upstream
++				// presents the captured Hills profile and query identity
++				// (web_profile.go); legacy clients keep their own shape.
++				applyHillsWebNegotiation(instBody, instQuery, inst.Client)
++			} else {
++				// Ordinary players on a resident Hills upstream present the
++				// captured Hills profile and query identity too
++				// (client_profile.go).
++				applyHillsClientPlaybackInfo(instBody, instQuery, inst.Client)
++			}
+ 			c.payload, c.binding, c.err = a.fetchPlaybackCandidate(fr, inst.Client, inst.OriginalID, instQuery, instBody)
+ 			results <- outcome{index, c}
+ 		}(index, inst)
+diff --git a/internal/backend/playback_routes.go b/internal/backend/playback_routes.go
+index 5257aa7..45e61c9 100644
+--- a/internal/backend/playback_routes.go
++++ b/internal/backend/playback_routes.go
+@@ -56,11 +56,17 @@ func (a *App) handleStrictActiveEncodings(w http.ResponseWriter, r *http.Request
+ 		writeStrictPlaybackError(w, errStrictSourceUnavailable)
+ 		return
+ 	}
+-	if err := a.forwardNoContent(r, client, http.MethodDelete, "/Videos/ActiveEncodings", query, nil); err != nil {
+-		if !writePreparationError(w, err) {
+-			writeJSON(w, 502, map[string]any{"kind": "playback-stop-failed"})
++	// A resident Hills upstream never sees ActiveEncodings cleanup from
++	// the Hills client (captured sessions send none); the web strict
++	// protocol's teardown DELETE is answered locally instead (see
++	// web_profile.go).
++	if !hillsResidentClient(client) {
++		if err := a.forwardNoContent(r, client, http.MethodDelete, "/Videos/ActiveEncodings", query, nil); err != nil {
++			if !writePreparationError(w, err) {
++				writeJSON(w, 502, map[string]any{"kind": "playback-stop-failed"})
++			}
++			return
+ 		}
+-		return
+ 	}
+ 	a.confirmStrictPlaybackCleanup(r, *req.Playback)
+ 	a.retireStrictPlaybackBinding(*req.Playback)
+diff --git a/internal/backend/playback_session_events.go b/internal/backend/playback_session_events.go
+index dcdcd01..8b26455 100644
+--- a/internal/backend/playback_session_events.go
++++ b/internal/backend/playback_session_events.go
+@@ -187,6 +187,15 @@ func (a *App) strictPlaybackEventFor(binding playbackIdentityBinding, body map[s
+ 	delete(local, "PlaySessionId")
+ 	local["SessionId"] = binding.AttemptID
+ 
++	if a.Upstream != nil {
++		if client := a.Upstream.ClientByID(binding.ServerID); client != nil {
++			// The upstream copy of a web-player event is normalized to
++			// the Hills body shape (web_profile.go); the local copy
++			// above keeps the web values for tracker/limiter use.
++			normalizeHillsWebEvent(upstream, kind, client)
++		}
++	}
++
+ 	return &strictPlaybackEvent{
+ 		Binding:  binding,
+ 		Kind:     kind,
+diff --git a/internal/backend/session_userdata.go b/internal/backend/session_userdata.go
+index c48c185..2a5437e 100644
+--- a/internal/backend/session_userdata.go
++++ b/internal/backend/session_userdata.go
+@@ -419,7 +419,8 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
+ 	// process; statistics are only written for a confirmed 2xx.
+ 	activityEvent := a.beginUpstreamActivityEvent(r, serverID, client, body)
+ 	confirmed := false
+-	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing", nil, body); err != nil {
++	upstreamBody := hillsClientSessionBody(body, playbackEventStarted, client)
++	if err := a.forwardNoContent(r, client, http.MethodPost, "/Sessions/Playing", nil, upstreamBody); err != nil {
+ 		// A preparation failure means the request never left the process, so the
+ 		// client gets the preparation status and no local progress is recorded for
+ 		// a play event that was never announced upstream.
+@@ -552,7 +553,8 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request,
+ 	// Statistics are bound to the account and receipt order at send time.
+ 	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
+ 	confirmed := false
+-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, event.Body); err != nil {
++	upstreamBody := hillsClientSessionBody(event.Body, playbackEventProgress, client)
++	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, upstreamBody); err != nil {
+ 		// A preparation failure is the client's or the configuration's, and
+ 		// reporting it is what makes the failure visible instead of looking like a
+ 		// successful report.
+@@ -601,7 +603,8 @@ func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, e
+ 	}
+ 	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
+ 	confirmed := false
+-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, event.Body); err != nil {
++	upstreamBody := hillsClientSessionBody(event.Body, playbackEventStopped, client)
++	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, upstreamBody); err != nil {
+ 		if status, ok := preparationErrorStatus(err); ok {
+ 			// The stop still has to release the concurrency unit and record the
+ 			// local progress: leaving them behind would strand a playback permit.
+diff --git a/internal/backend/web_profile.go b/internal/backend/web_profile.go
+new file mode 100644
+index 0000000..80c4bb7
+--- /dev/null
++++ b/internal/backend/web_profile.go
+@@ -0,0 +1,149 @@
++package backend
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++)
++
++// Web playback presenting Hills to resident upstreams.
++//
++// The built-in web player's PlaybackInfo carries a browser
++// DeviceProfile (public/web/data.js in the upstream tree): a 120M
++// streaming cap, direct play only for mp4/h264/aac, an HLS transcoding
++// profile, and vtt/ass-only subtitles. Identity headers do not change
++// those actual capabilities, so even on a resident upstream — where
++// every request already carries the resident Hills identity headers —
++// the upstream sees a browser capability profile riding on a Hills
++// client identity, and answers with transcoding instead of a direct
++// stream. Its session-event bodies are reshaped by the web reporting
++// code just as differently: 13-field Playing (IsPaused false, an extra
++// RunTimeTicks), 'TimeUpdate' progress names, a 4-field Stopped, and a
++// DELETE /Videos/ActiveEncodings at teardown that Hills never sends.
++//
++// For a resident upstream whose fixed identity is the captured Hills
++// client, the strict web negotiation therefore presents the captured
++// Hills shapes instead (all verified against Hills captures):
++//
++//   - PlaybackInfo: the captured Hills DeviceProfile (the same
++//     template keepalive sends), the X-Emby-* identity query
++//     parameters Hills carries, and none of the web-only top-level
++//     fields (AutoOpenLiveStream, top-level MaxStreamingBitrate,
++//     EnableDirect*/EnableTranscoding, MediaSourceId and the track
++//     pre-selections — Hills sends none of those in PlaybackInfo);
++//   - session events: the full Hills body (lowercase event names, no
++//     RunTimeTicks, template defaults for fields the web reporting
++//     omits, and the paused first Playing packet Hills sends);
++//   - ActiveEncodings cleanup is answered locally (see
++//     handleStrictActiveEncodings), never forwarded.
++//
++// An explicit forced-transcoding request (the web player's
++// compatibility mode) is left untouched, as are non-resident
++// upstreams and resident identities that are not Hills: presenting
++// one client's profile under a different client's identity would be
++// a worse mismatch, not a better one. Local tracker/watch state is
++// unaffected: only the copy forwarded upstream is normalized.
++//
++// What this cannot do: make the browser session itself Hills-shaped
++// in time. Progress cadence (the web engine reports on a strict 10s
++// tick with positions ahead of wall-clock) and media pull patterns
++// (5MiB bounded block reads) come from the web player engine, and
++// direct-stream sources in codecs the browser cannot decode (HEVC
++// video, DTS/TrueHD-class audio) may simply not play in the web
++// player once the upstream stops transcoding. See hills-profile/
++// README.md in the patch repo for the full investigation.
++
++// hillsResidentClient reports whether client presents the fixed
++// captured Hills identity on every request.
++func hillsResidentClient(client *UpstreamClient) bool {
++	return client != nil && client.Config.SpoofClient == "resident" && client.residentIdentity != nil &&
++		client.residentIdentity.Headers.Get("X-Emby-Client") == "Hills Windows"
++}
++
++// applyHillsWebNegotiation rewrites one strict-negotiation
++// PlaybackInfo instance (body and query are per-instance clones) for
++// a resident Hills upstream. It is a no-op for other clients and for
++// forced-transcode requests.
++func applyHillsWebNegotiation(body map[string]any, query url.Values, client *UpstreamClient) {
++	if body == nil || query == nil || !hillsResidentClient(client) {
++		return
++	}
++	if body["EnableTranscoding"] == true || body["EnableDirectPlay"] == false || body["EnableDirectStream"] == false {
++		return
++	}
++	body["DeviceProfile"] = decodeKeepaliveDeviceProfile()
++	for _, key := range []string{
++		"AutoOpenLiveStream", "MaxStreamingBitrate",
++		"EnableDirectPlay", "EnableDirectStream", "EnableTranscoding",
++		"MediaSourceId", "AudioStreamIndex", "SubtitleStreamIndex",
++	} {
++		delete(body, key)
++	}
++	headers := client.residentIdentity.Headers
++	clientName := headers.Get("X-Emby-Client")
++	version := headers.Get("X-Emby-Client-Version")
++	deviceName := headers.Get("X-Emby-Device-Name")
++	deviceID := headers.Get("X-Emby-Device-Id")
++	if clientName != "" {
++		query.Set("X-Emby-Client", clientName)
++	}
++	if version != "" {
++		query.Set("X-Emby-Client-Version", version)
++	}
++	if deviceName != "" {
++		query.Set("X-Emby-Device-Name", deviceName)
++	}
++	if deviceID != "" {
++		query.Set("X-Emby-Device-Id", deviceID)
++	}
++	if clientName != "" && deviceID != "" {
++		query.Set("X-Emby-Authorization", fmt.Sprintf(`Emby Client="%s", Device="%s", DeviceId="%s", Version="%s"`, clientName, deviceName, deviceID, version))
++	}
++	if language := headers.Get("Accept-Language"); language != "" {
++		query.Set("X-Emby-Language", language)
++	} else {
++		query.Set("X-Emby-Language", "zh-cn")
++	}
++}
++
++// normalizeHillsWebEvent rewrites the upstream copy of one strict web
++// session-event body into the Hills body shape. Values the web player
++// reported win; fields it omits take the Hills template defaults (the
++// same constants keepalive sends). The Started packet always reports
++// paused first, as Hills does; a Stopped body that carries no track
++// indices gets the neutral defaults (audio 0, subtitle -1) — the one
++// place where the normalized copy can disagree with the session's
++// actual selection, since the web Stopped body omits them entirely.
++func normalizeHillsWebEvent(body map[string]any, kind playbackEventKind, client *UpstreamClient) {
++	if body == nil || !hillsResidentClient(client) {
++		return
++	}
++	if name, ok := body["EventName"].(string); ok {
++		body["EventName"] = strings.ToLower(name)
++	}
++	delete(body, "RunTimeTicks")
++	setIfAbsent := func(key string, value any) {
++		if _, ok := body[key]; !ok {
++			body[key] = value
++		}
++	}
++	if kind == playbackEventStarted {
++		body["IsPaused"] = true
++	} else {
++		setIfAbsent("IsPaused", false)
++	}
++	setIfAbsent("AudioStreamIndex", 0)
++	setIfAbsent("CanSeek", true)
++	setIfAbsent("IsMuted", false)
++	setIfAbsent("MaxStreamingBitrate", 140000000)
++	setIfAbsent("PlayMethod", "DirectStream")
++	setIfAbsent("PlaybackRate", 1)
++	setIfAbsent("PlaybackStartTimeTicks", 0)
++	setIfAbsent("PlaylistIndex", 0)
++	setIfAbsent("PlaylistLength", 1)
++	setIfAbsent("RepeatMode", "RepeatNone")
++	setIfAbsent("Shuffle", false)
++	setIfAbsent("SubtitleOffset", 0)
++	setIfAbsent("SubtitleStreamIndex", -1)
++	setIfAbsent("VolumeLevel", 100)
++}
+diff --git a/internal/backend/web_profile_test.go b/internal/backend/web_profile_test.go
+new file mode 100644
+index 0000000..5e4c8ee
+--- /dev/null
++++ b/internal/backend/web_profile_test.go
+@@ -0,0 +1,209 @@
++package backend
++
++import (
++	"net/url"
++	"strings"
++	"testing"
++)
++
++func webProfileClient(t *testing.T, mode, clientName string) *UpstreamClient {
++	t.Helper()
++	cfg := UpstreamConfig{ID: "srv1", Name: "Fixture", URL: "http://upstream.invalid", SpoofClient: mode}
++	client := newUpstreamClient(Config{}, cfg, 0, nil)
++	if mode == "resident" {
++		client.residentIdentity = newResidentIdentitySnapshot(ResidentUA{
++			Identity: UAIdentity{
++				Client: clientName, ClientVersion: "1.7.2",
++				DeviceName: "Win11", DeviceID: "dev-1",
++				UserAgent: "Hills Windows/1.7.2 (windows)",
++			},
++		})
++	}
++	return client
++}
++
++func browserWebBody() map[string]any {
++	return map[string]any{
++		"UserId":              "local-user",
++		"MediaSourceId":       "ms1",
++		"DeviceProfile":       map[string]any{"MaxStreamingBitrate": float64(120000000)},
++		"AutoOpenLiveStream":  true,
++		"MaxStreamingBitrate": float64(120000000),
++		"AudioStreamIndex":    float64(1),
++		"SubtitleStreamIndex": float64(-1),
++	}
++}
++
++func TestApplyHillsWebNegotiationReplacesBrowserProfile(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := browserWebBody()
++	query := url.Values{"UserId": []string{"local-user"}}
++
++	applyHillsWebNegotiation(body, query, client)
++
++	profile, _ := body["DeviceProfile"].(map[string]any)
++	if profile == nil || profile["MaxStreamingBitrate"] != float64(200000000) {
++		t.Fatalf("DeviceProfile must become the captured Hills one: %v", body["DeviceProfile"])
++	}
++	if subs, _ := profile["SubtitleProfiles"].([]any); len(subs) != 32 {
++		t.Fatalf("Hills DeviceProfile SubtitleProfiles = %v, want the captured 32", len(subs))
++	}
++	for _, key := range []string{
++		"AutoOpenLiveStream", "MaxStreamingBitrate",
++		"EnableDirectPlay", "EnableDirectStream", "EnableTranscoding",
++		"MediaSourceId", "AudioStreamIndex", "SubtitleStreamIndex",
++	} {
++		if _, ok := body[key]; ok {
++			t.Fatalf("web-only field %s must be dropped: %v", key, body)
++		}
++	}
++	if body["UserId"] != "local-user" {
++		t.Fatalf("UserId must survive the swap: %v", body)
++	}
++	if query.Get("X-Emby-Client") != "Hills Windows" ||
++		query.Get("X-Emby-Client-Version") != "1.7.2" ||
++		query.Get("X-Emby-Device-Id") != "dev-1" ||
++		query.Get("X-Emby-Device-Name") != "Win11" ||
++		query.Get("X-Emby-Language") != "zh-cn" {
++		t.Fatalf("query must carry the Hills identity like a real client: %v", query)
++	}
++	auth := query.Get("X-Emby-Authorization")
++	if !strings.Contains(auth, `Client="Hills Windows"`) || strings.Contains(auth, "Token") {
++		t.Fatalf("query X-Emby-Authorization must name the client without a token: %q", auth)
++	}
++}
++
++func TestApplyHillsWebNegotiationLeavesForcedTranscodeAlone(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := browserWebBody()
++	body["EnableDirectPlay"] = false
++	body["EnableTranscoding"] = true
++	query := url.Values{"UserId": []string{"local-user"}}
++
++	applyHillsWebNegotiation(body, query, client)
++
++	profile, _ := body["DeviceProfile"].(map[string]any)
++	if profile == nil || profile["MaxStreamingBitrate"] != float64(120000000) {
++		t.Fatalf("forced-transcode request must keep the browser profile: %v", body)
++	}
++	if _, ok := body["AutoOpenLiveStream"]; !ok {
++		t.Fatalf("forced-transcode request must stay untouched: %v", body)
++	}
++	if query.Get("X-Emby-Client") != "" {
++		t.Fatalf("forced-transcode query must stay untouched: %v", query)
++	}
++}
++
++func TestApplyHillsWebNegotiationRequiresResidentHills(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		mode       string
++		clientName string
++	}{
++		{"passthrough", "passthrough", "Hills Windows"},
++		{"custom", "custom", "Hills Windows"},
++		{"other resident client", "resident", "Emby Theater"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			client := webProfileClient(t, tc.mode, tc.clientName)
++			body := browserWebBody()
++			query := url.Values{"UserId": []string{"local-user"}}
++
++			applyHillsWebNegotiation(body, query, client)
++
++			profile, _ := body["DeviceProfile"].(map[string]any)
++			if profile == nil || profile["MaxStreamingBitrate"] != float64(120000000) {
++				t.Fatalf("profile must stay the browser one: %v", body)
++			}
++			if query.Get("X-Emby-Client") != "" {
++				t.Fatalf("query must stay untouched: %v", query)
++			}
++		})
++	}
++}
++
++func webPlayingBody() map[string]any {
++	return map[string]any{
++		"AudioStreamIndex":    float64(1),
++		"CanSeek":             true,
++		"IsMuted":             false,
++		"IsPaused":            false,
++		"ItemId":              "item1",
++		"MediaSourceId":       "ms1",
++		"PlayMethod":          "DirectStream",
++		"PlaySessionId":       "ps1",
++		"PlaybackRate":        float64(1),
++		"PositionTicks":       float64(390000000),
++		"RunTimeTicks":        float64(27390720000),
++		"SubtitleStreamIndex": float64(-1),
++		"VolumeLevel":         float64(100),
++	}
++}
++
++func TestNormalizeHillsWebEventPlaying(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++	body := webPlayingBody()
++
++	normalizeHillsWebEvent(body, playbackEventStarted, client)
++
++	if len(body) != 19 {
++		t.Fatalf("normalized Playing must carry the 19 Hills fields, got %d: %v", len(body), body)
++	}
++	if body["IsPaused"] != true {
++		t.Fatalf("Hills starts paused: %v", body["IsPaused"])
++	}
++	if _, ok := body["RunTimeTicks"]; ok {
++		t.Fatalf("RunTimeTicks is not a Hills session field: %v", body)
++	}
++	if body["MaxStreamingBitrate"] != 140000000 || body["PlaylistLength"] != 1 || body["RepeatMode"] != "RepeatNone" {
++		t.Fatalf("template defaults missing: %v", body)
++	}
++	if body["AudioStreamIndex"] != float64(1) || body["PositionTicks"] != float64(390000000) {
++		t.Fatalf("reported values must survive normalization: %v", body)
++	}
++}
++
++func TestNormalizeHillsWebEventProgressAndStopped(t *testing.T) {
++	client := webProfileClient(t, "resident", "Hills Windows")
++
++	progress := webPlayingBody()
++	progress["EventName"] = "TimeUpdate"
++	progress["PositionTicks"] = float64(508180000)
++	normalizeHillsWebEvent(progress, playbackEventProgress, client)
++	if progress["EventName"] != "timeupdate" {
++		t.Fatalf("Hills event names are lowercase: %v", progress["EventName"])
++	}
++	if len(progress) != 20 {
++		t.Fatalf("normalized Progress must be the 19 Hills fields plus EventName, got %d", len(progress))
++	}
++
++	stopped := map[string]any{
++		"ItemId":        "item1",
++		"MediaSourceId": "ms1",
++		"PlaySessionId": "ps1",
++		"PositionTicks": float64(1022130000),
++	}
++	normalizeHillsWebEvent(stopped, playbackEventStopped, client)
++	if len(stopped) != 19 {
++		t.Fatalf("normalized Stopped must carry the 19 Hills fields, got %d: %v", len(stopped), stopped)
++	}
++	if stopped["IsPaused"] != false || stopped["PlayMethod"] != "DirectStream" ||
++		stopped["AudioStreamIndex"] != 0 || stopped["SubtitleStreamIndex"] != -1 {
++		t.Fatalf("Stopped defaults wrong: %v", stopped)
++	}
++}
++
++func TestNormalizeHillsWebEventSkipsNonHills(t *testing.T) {
++	client := webProfileClient(t, "passthrough", "Hills Windows")
++	body := webPlayingBody()
++	body["EventName"] = "TimeUpdate"
++
++	normalizeHillsWebEvent(body, playbackEventProgress, client)
++
++	if body["EventName"] != "TimeUpdate" {
++		t.Fatalf("non-resident events must stay untouched: %v", body["EventName"])
++	}
++	if _, ok := body["RunTimeTicks"]; !ok {
++		t.Fatalf("non-resident events must stay untouched: %v", body)
++	}
++}

@@ -1,0 +1,1517 @@
+diff --git a/internal/backend/keepalive.go b/internal/backend/keepalive.go
+new file mode 100644
+index 0000000..8e8e3a2
+--- /dev/null
++++ b/internal/backend/keepalive.go
+@@ -0,0 +1,937 @@
++package backend
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math/rand/v2"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Automatic keepalive playback.
++//
++// Some upstreams delete accounts that do not watch enough within a window.
++// The upstream-activity policy already records, per server, how often a
++// qualified watch must happen (interval) and how long it must accumulate
++// (minWatchSeconds); until now that policy only reminded a human. When it
++// is enabled, this executor acts on it: once the qualified reference enters
++// its due window, it plays one item on that upstream exactly the way the
++// captured Hills Windows session did — PlaybackInfo, an open-ended media
++// Range read at playback pace, Sessions/Playing, ~11s Progress heartbeats,
++// Stopped — then hides the item from the upstream Continue Watching and
++// records the qualified watch so the next cycle is computed from it.
++//
++// Anti-patterning is deliberate (providers may flag mechanical traffic):
++//   - the start instant is drawn once per cycle from the 24h before the
++//     due time (half the interval when shorter), never a fixed clock time;
++//   - the watched duration is minWatch plus a random 0–45s;
++//   - the Progress cadence jitters ±20% around Hills' 11s;
++//   - every request carries the upstream's configured resident/passthrough
++//     identity like any other EIO request; a signed DirectStreamUrl is
++//     fetched byte-for-byte as issued (see keepaliveFetchMedia).
++//
++// Execution is sequential (one server at a time) and best-effort: failures
++// log and retry minutes later, never touching playback serving.
++
++const (
++	keepaliveTickInterval          = 30 * time.Second
++	keepaliveFirstProgressDelayMax = 3 * time.Second
++	keepaliveMaxCandidates         = 5
++	// keepaliveMediaAcceptEncoding is the Accept-Encoding a Hills media
++	// request carries; the proxy media hop forwards it upstream (and onto
++	// the external redirect), so keepalive fetches send it too.
++	keepaliveMediaAcceptEncoding = "deflate, gzip, br, zstd"
++	// Hills also opens most plays with a bounded probe of the first 16MiB
++	// alongside the open-ended pull (10 of 11 captured sessions); the
++	// probe carries its own Range/Accept-Encoding and is best-effort.
++	keepaliveProbeRange          = "bytes=0-16777215"
++	keepaliveProbeAcceptEncoding = "gzip, deflate"
++	keepaliveProbeMaxBytes       = 16 << 20
++	keepaliveProbeTimeout        = 30 * time.Second
++)
++
++// Package-level knobs tests override; production reads the defaults.
++var (
++	keepaliveProgressInterval = 11 * time.Second
++	keepaliveWatchExtra       = func() time.Duration {
++		return time.Duration(rand.Int64N(46)) * time.Second
++	}
++	// keepaliveDelayJitter draws one inter-request delay in [min, max].
++	// A real client never fires the playback sequence back-to-back; the
++	// gaps between library fetch, PlaybackInfo, media pull, Playing,
++	// candidate retries and HideFromResume all carry random delays.
++	// Tests zero it.
++	keepaliveDelayJitter = func(min, max time.Duration) time.Duration {
++		if max <= min {
++			return min
++		}
++		return min + time.Duration(rand.Float64()*float64(max-min))
++	}
++)
++
++// keepaliveSleep waits one jittered inter-request delay, aborting early
++// when the keepalive context is cancelled (shutdown).
++func keepaliveSleep(ctx context.Context, min, max time.Duration) error {
++	delay := keepaliveDelayJitter(min, max)
++	if delay <= 0 {
++		return nil
++	}
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
++	}
++}
++
++// keepaliveDeviceProfile is the Hills Windows DeviceProfile captured from a
++// real PlaybackInfo request, verbatim. Sending the same profile is what
++// makes the upstream answer with the same DirectStream shape a real Hills
++// session gets.
++const keepaliveDeviceProfileJSON = `{"ContainerProfiles":[],"DirectPlayProfiles":[{"Type":"Video"},{"Type":"Audio"}],"MaxStaticBitrate":200000000,"MaxStreamingBitrate":200000000,"MusicStreamingTranscodingBitrate":200000000,"SubtitleProfiles":[{"Format":"vtt","Method":"External"},{"Format":"ass","Method":"External"},{"Format":"ssa","Method":"External"},{"Format":"srt","Method":"External"},{"Format":"sub","Method":"External"},{"Format":"subrip","Method":"External"},{"Format":"smi","Method":"External"},{"Format":"ttml","Method":"External"},{"Format":"webvtt","Method":"External"},{"Format":"dvdsub","Method":"External"},{"Format":"sup","Method":"External"},{"Format":"dvdsub","Method":"Embed"},{"Format":"vobsub","Method":"Embed"},{"Format":"vtt","Method":"Embed"},{"Format":"ass","Method":"Embed"},{"Format":"ssa","Method":"Embed"},{"Format":"srt","Method":"Embed"},{"Format":"sub","Method":"Embed"},{"Format":"pgssub","Method":"Embed"},{"Format":"pgs","Method":"Embed"},{"Format":"subrip","Method":"Embed"},{"Format":"smi","Method":"Embed"},{"Format":"ttml","Method":"Embed"},{"Format":"webvtt","Method":"Embed"},{"Format":"mov_text","Method":"Embed"},{"Format":"dvb_teletext","Method":"Embed"},{"Format":"dvb_subtitle","Method":"Embed"},{"Format":"dvbsub","Method":"Embed"},{"Format":"idx","Method":"Embed"},{"Format":"sup","Method":"Embed"},{"Format":"vtt","Method":"Hls"},{"Format":"vtt","Method":"Hls"}],"TranscodingProfiles":[{"AudioCodec":"aac,mp3,wav,ac3,eac3,flac,opus","BreakOnNonKeyFrames":true,"Container":"ts","Context":"Streaming","ManifestSubtitles":"vtt","MaxAudioChannels":"6","MinSegments":"1","Protocol":"hls","Type":"Video","VideoCodec":"hevc,h264,h265,mpeg4"}]}`
++
++func decodeKeepaliveDeviceProfile() map[string]any {
++	var profile map[string]any
++	if err := json.Unmarshal([]byte(keepaliveDeviceProfileJSON), &profile); err != nil {
++		return map[string]any{}
++	}
++	return profile
++}
++
++// keepalivePlan is one server's randomized instant for the current cycle.
++type keepalivePlan struct {
++	referenceAt int64
++	runAt       time.Time
++}
++
++// keepalivePlanner draws and remembers each cycle's instant. The draw is
++// per reference: a successful keepalive advances the reference, which
++// naturally draws a fresh instant for the next cycle.
++type keepalivePlanner struct {
++	mu     sync.Mutex
++	plans  map[string]keepalivePlan
++	jitter func() float64 // [0,1), replaceable in tests
++}
++
++func newKeepalivePlanner() *keepalivePlanner {
++	return &keepalivePlanner{plans: map[string]keepalivePlan{}, jitter: rand.Float64}
++}
++
++func (p *keepalivePlanner) nextRun(serverID string, referenceAt int64, dueAt time.Time, interval time.Duration, now time.Time) time.Time {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.plans == nil {
++		p.plans = map[string]keepalivePlan{}
++	}
++	if plan, ok := p.plans[serverID]; ok && plan.referenceAt == referenceAt {
++		return plan.runAt
++	}
++	window := interval / 2
++	if window > 24*time.Hour {
++		window = 24 * time.Hour
++	}
++	if window < time.Hour {
++		window = time.Hour
++	}
++	windowStart := dueAt.Add(-window)
++	runAt := windowStart.Add(time.Duration(p.jitter() * float64(window)))
++	if runAt.Before(now) {
++		// Enabled long after the window opened (or already overdue, or a
++		// restart redrew a past instant): run within the first minute so a
++		// fresh container does not sit idle before its first keepalive.
++		runAt = now.Add(time.Duration(p.jitter() * float64(30*time.Second)))
++	}
++	p.plans[serverID] = keepalivePlan{referenceAt: referenceAt, runAt: runAt}
++	return runAt
++}
++
++// scheduled reports whether an instant is already drawn for this cycle, so
++// the tick can log a new plan exactly once instead of every 30 seconds.
++func (p *keepalivePlanner) scheduled(serverID string, referenceAt int64) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	plan, ok := p.plans[serverID]
++	return ok && plan.referenceAt == referenceAt
++}
++
++func (p *keepalivePlanner) clear(serverID string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	delete(p.plans, serverID)
++}
++
++// retryLater reschedules a failed cycle 1–4 hours out (uniform random):
++// patient enough to ride out an upstream outage without hammering it,
++// rare enough that a permanently broken credential stays low-profile.
++func (p *keepalivePlanner) retryLater(serverID string, now time.Time) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	plan, ok := p.plans[serverID]
++	if !ok {
++		return
++	}
++	plan.runAt = now.Add(time.Hour + time.Duration(p.jitter()*float64(3*time.Hour)))
++	p.plans[serverID] = plan
++}
++
++// runKeepaliveLoop is the periodic driver started from App.Run. It ticks
++// once immediately (a fresh container should reach its first overdue
++// keepalive within the first minute, not wait out the first interval) and
++// then every keepaliveTickInterval.
++func (a *App) runKeepaliveLoop(ctx context.Context) {
++	planner := newKeepalivePlanner()
++	a.runKeepaliveTick(ctx, planner, time.Now())
++	ticker := time.NewTicker(keepaliveTickInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			a.runKeepaliveTick(ctx, planner, time.Now())
++		}
++	}
++}
++
++// runKeepaliveTick considers every upstream once. Only servers whose policy
++// is enabled and whose randomized instant has arrived execute, sequentially.
++func (a *App) runKeepaliveTick(ctx context.Context, planner *keepalivePlanner, now time.Time) {
++	if a == nil || a.UpstreamActivity == nil || !a.UpstreamActivity.Available() || a.Upstream == nil || a.ConfigStore == nil {
++		return
++	}
++	cfg := a.ConfigStore.Snapshot()
++	for i := range cfg.Upstream {
++		if ctx.Err() != nil {
++			return
++		}
++		upstream := &cfg.Upstream[i]
++		serverID := upstream.ID
++		scope := UpstreamAccountScope(upstream)
++		if strings.TrimSpace(serverID) == "" || scope == "" {
++			continue
++		}
++		policy, err := a.UpstreamActivity.GetPolicy(serverID)
++		if err != nil {
++			a.logUpstreamActivityProblem("policy", serverID, err)
++			continue
++		}
++		if !policy.Enabled {
++			continue
++		}
++		summary, found, err := a.UpstreamActivity.Read(serverID, scope)
++		if err != nil {
++			a.logUpstreamActivityProblem("read", serverID, err)
++			continue
++		}
++		if !found {
++			continue
++		}
++		view := ComputeUpstreamActivityView(policy, summary, now.UnixMilli(), true)
++		if view.DueAt == nil && view.ReferenceAt != nil {
++			// A reference exists but no schedule can be derived (future
++			// reference or invalid interval): never guess a run time.
++			continue
++		}
++		referenceAt, dueAt, interval := keepaliveDue(policy, view, now)
++		alreadyScheduled := planner.scheduled(serverID, referenceAt)
++		runAt := planner.nextRun(serverID, referenceAt, dueAt, interval, now)
++		if !alreadyScheduled && a.Logger != nil {
++			a.Logger.Infof("keepalive scheduled server=%s at=%s", keepaliveLabel(upstream.Name, serverID), runAt.Format(time.RFC3339))
++		}
++		if now.Before(runAt) {
++			continue
++		}
++		if a.executeKeepaliveForServer(ctx, serverID, scope, policy) {
++			planner.clear(serverID)
++		} else {
++			planner.retryLater(serverID, time.Now())
++		}
++	}
++}
++
++// executeKeepaliveForServer plays one keepalive session on a server and, on
++// success, records the qualified watch so the reminder cycle advances.
++func (a *App) executeKeepaliveForServer(ctx context.Context, serverID, scope string, policy UpstreamActivityPolicy) bool {
++	// At most one upstream plays keepalive at a time, however the tick
++	// loop evolves: the lock makes the single-flight rule a guarantee
++	// instead of an accident of the loop being single-goroutine today.
++	a.keepaliveMu.Lock()
++	defer a.keepaliveMu.Unlock()
++	client := a.Upstream.ClientByID(serverID)
++	label := keepaliveLabel(keepaliveClientLabel(client), serverID)
++	if client == nil || !client.IsOnline() {
++		a.logKeepaliveWarn("keepalive skipped for server %s: upstream offline", label)
++		return false
++	}
++	userID := client.clientUserID()
++	if userID == "" {
++		a.logKeepaliveWarn("keepalive skipped for server %s: no upstream user", label)
++		return false
++	}
++	watchTarget := time.Duration(policy.MinWatchSeconds)*time.Second + keepaliveWatchExtra()
++	if a.Logger != nil {
++		a.Logger.Infof("keepalive playback starting server=%s target=%s", label, watchTarget.Round(time.Second))
++	}
++	result, err := a.playKeepaliveSession(ctx, client, userID, watchTarget, keepaliveOptions{
++		progressInterval: keepaliveProgressInterval,
++		maxCandidates:    keepaliveMaxCandidates,
++	})
++	if err != nil {
++		a.logKeepaliveWarn("keepalive playback failed for server %s: %s", label, redactURLInError(err))
++		return false
++	}
++	nowMs := time.Now().UnixMilli()
++	record := UpstreamActivityRecord{
++		ServerID:        serverID,
++		AccountScope:    scope,
++		LastActivityAt:  &nowMs,
++		LastQualifiedAt: &nowMs,
++	}
++	if _, err := a.UpstreamActivity.Record(record, nowMs); err != nil {
++		a.logKeepaliveWarn("keepalive activity record failed for server %s: %s", label, redactURLInError(err))
++		return false
++	}
++	if a.Logger != nil {
++		a.Logger.Infof("keepalive playback completed server=%s item=%s watched=%s", label, result.ItemID, result.Watched.Round(time.Second))
++	}
++	return true
++}
++
++// keepaliveDue resolves one cycle's reference and due instant from the
++// policy view. A server with no qualified watch and no manual reference has
++// no evidence at all: its first keepalive is due now (reference 0, which
++// the planner jitters to within minutes and replaces once the first
++// qualified watch is recorded). A future reference or invalid interval
++// yields no schedule (ok=false handled by the caller via the view check).
++func keepaliveDue(policy UpstreamActivityPolicy, view UpstreamActivityView, now time.Time) (referenceAt int64, dueAt time.Time, interval time.Duration) {
++	if view.ReferenceAt != nil && view.DueAt != nil {
++		return *view.ReferenceAt, time.UnixMilli(*view.DueAt), time.Duration(*view.DueAt-*view.ReferenceAt) * time.Millisecond
++	}
++	return 0, now, keepaliveIntervalApprox(policy)
++}
++
++// keepaliveIntervalApprox sizes the planner window for a policy whose due
++// instant is being synthesized; months are approximated as 30 days because
++// the planner only needs a sane window, not calendar truth.
++func keepaliveIntervalApprox(policy UpstreamActivityPolicy) time.Duration {
++	value := time.Duration(policy.IntervalValue)
++	if value <= 0 {
++		value = 1
++	}
++	if policy.IntervalUnit == UpstreamActivityUnitMonths {
++		return value * 30 * 24 * time.Hour
++	}
++	return value * 24 * time.Hour
++}
++
++// keepaliveLabel renders a server for operator logs: its configured name
++// when it has one, falling back to the internal ID.
++func keepaliveLabel(name, id string) string {
++	if name != "" {
++		return name
++	}
++	return id
++}
++
++func keepaliveClientLabel(client *UpstreamClient) string {
++	if client == nil {
++		return ""
++	}
++	return keepaliveLabel(client.Name, client.ID)
++}
++
++func (a *App) logKeepaliveWarn(format string, args ...any) {
++	if a != nil && a.Logger != nil {
++		a.Logger.Warnf(format, args...)
++	}
++}
++
++func (a *App) logKeepaliveInfo(format string, args ...any) {
++	if a != nil && a.Logger != nil {
++		a.Logger.Infof(format, args...)
++	}
++}
++
++type keepaliveOptions struct {
++	progressInterval time.Duration
++	maxCandidates    int
++}
++
++type keepaliveResult struct {
++	ItemID        string
++	MediaSourceID string
++	Watched       time.Duration
++}
++
++// playKeepaliveSession runs the captured Hills sequence against one upstream
++// until watchTarget of playback has elapsed: PlaybackInfo, media fetch,
++// Playing, jittered Progress heartbeats, Stopped, HideFromResume. It tries
++// up to maxCandidates items until one reaches Playing.
++func (a *App) playKeepaliveSession(ctx context.Context, client *UpstreamClient, userID string, watchTarget time.Duration, opts keepaliveOptions) (keepaliveResult, error) {
++	if opts.progressInterval <= 0 {
++		opts.progressInterval = keepaliveProgressInterval
++	}
++	if opts.maxCandidates <= 0 {
++		opts.maxCandidates = keepaliveMaxCandidates
++	}
++	// Hills fetches its own user record on (re)connect, with the client
++	// identity carried in the query string (captured inbound shape),
++	// before any browsing or playback. The /System/Info/Public polls in
++	// the captures are the container healthcheck (Wget) hitting EIO
++	// itself — never Hills, never forwarded upstream — so they are not
++	// simulated. Best-effort: the candidate fetch/playback that follows
++	// decides the attempt anyway.
++	meQuery := url.Values{}
++	keepaliveIdentityQuery(meQuery, client, a.Identity)
++	_, _ = client.RequestJSON(ctx, nil, a.Identity, http.MethodGet, "/Users/"+userID, meQuery, nil)
++	if err := keepaliveSleep(ctx, 500*time.Millisecond, 2*time.Second); err != nil {
++		return keepaliveResult{}, err
++	}
++	candidates, err := a.keepaliveCandidates(ctx, client, userID)
++	if err != nil {
++		return keepaliveResult{}, err
++	}
++	var lastErr error
++	for attempt, itemID := range candidates {
++		if len(itemID) == 0 {
++			continue
++		}
++		// Space the requests like a human browsing to the next title:
++		// a short pause before the first PlaybackInfo, a longer one
++		// before retrying with another candidate.
++		delayMin, delayMax := 500*time.Millisecond, 2*time.Second
++		if attempt > 0 {
++			delayMin, delayMax = time.Second, 4*time.Second
++		}
++		if err := keepaliveSleep(ctx, delayMin, delayMax); err != nil {
++			return keepaliveResult{}, err
++		}
++		result, played, err := a.playKeepaliveItem(ctx, client, userID, itemID, watchTarget, opts)
++		if played {
++			return result, err
++		}
++		if err != nil {
++			lastErr = err
++		}
++		if ctx.Err() != nil {
++			return keepaliveResult{}, ctx.Err()
++		}
++	}
++	if lastErr == nil {
++		lastErr = errors.New("keepalive: no candidate item")
++	}
++	return keepaliveResult{}, fmt.Errorf("keepalive: %w", lastErr)
++}
++
++// keepaliveCandidates returns original item ids from a random window of the
++// upstream's movie/episode library.
++func (a *App) keepaliveCandidates(ctx context.Context, client *UpstreamClient, userID string) ([]string, error) {
++	base := url.Values{}
++	base.Set("Recursive", "true")
++	base.Set("IncludeItemTypes", "Movie,Episode")
++	first := cloneValues(base)
++	first.Set("Limit", "1")
++	first.Set("StartIndex", "0")
++	payload, err := client.RequestJSON(ctx, nil, a.Identity, http.MethodGet, "/Users/"+userID+"/Items", first, nil)
++	if err != nil {
++		return nil, err
++	}
++	data, ok := payload.(map[string]any)
++	if !ok {
++		return nil, errors.New("keepalive: unexpected items response")
++	}
++	total, _ := numericInt64(data["TotalRecordCount"])
++	offset := int64(0)
++	if total > 1 {
++		offset = rand.Int64N(total)
++	}
++	window := cloneValues(base)
++	window.Set("Limit", "24")
++	window.Set("StartIndex", fmt.Sprint(offset))
++	payload, err = client.RequestJSON(ctx, nil, a.Identity, http.MethodGet, "/Users/"+userID+"/Items", window, nil)
++	if err != nil {
++		return nil, err
++	}
++	data, ok = payload.(map[string]any)
++	if !ok {
++		return nil, errors.New("keepalive: unexpected items response")
++	}
++	var ids []string
++	for _, raw := range asItems(data) {
++		if id, _ := raw["Id"].(string); id != "" {
++			ids = append(ids, id)
++		}
++	}
++	if len(ids) == 0 {
++		return nil, errors.New("keepalive: upstream library is empty")
++	}
++	return ids, nil
++}
++
++// playKeepaliveItem attempts one item. played=true means Sessions/Playing
++// was accepted upstream, so the caller must not silently try another item
++// as if nothing happened (the result/error then describe this attempt).
++func (a *App) playKeepaliveItem(ctx context.Context, client *UpstreamClient, userID, itemID string, watchTarget time.Duration, opts keepaliveOptions) (keepaliveResult, bool, error) {
++	query := url.Values{}
++	query.Set("UserId", userID)
++	keepaliveIdentityQuery(query, client, a.Identity)
++	// Mirrors the proxied PlaybackInfo shape: IsPlayback and UserId ride in
++	// the body, the client identity in the query (see keepaliveIdentityQuery).
++	body := map[string]any{"DeviceProfile": decodeKeepaliveDeviceProfile(), "IsPlayback": true, "UserId": userID}
++	payload, err := client.RequestJSON(ctx, nil, a.Identity, http.MethodPost, "/Items/"+itemID+"/PlaybackInfo", query, body)
++	if err != nil {
++		return keepaliveResult{}, false, err
++	}
++	info, ok := payload.(map[string]any)
++	if !ok {
++		return keepaliveResult{}, false, errors.New("keepalive: unexpected PlaybackInfo response")
++	}
++	playSessionID, _ := info["PlaySessionId"].(string)
++	if playSessionID == "" {
++		return keepaliveResult{}, false, errors.New("keepalive: PlaybackInfo returned no PlaySessionId")
++	}
++	var source map[string]any
++	for _, candidate := range asItems(map[string]any{"Items": info["MediaSources"]}) {
++		if id, _ := candidate["Id"].(string); id != "" {
++			if urlText, _ := candidate["DirectStreamUrl"].(string); urlText != "" {
++				source = candidate
++				break
++			}
++			if source == nil {
++				source = candidate
++			}
++		}
++	}
++	if source == nil {
++		return keepaliveResult{}, false, errors.New("keepalive: PlaybackInfo returned no media source")
++	}
++	mediaSourceID, _ := source["Id"].(string)
++	// Hills starts on the source's default audio stream (its ordinal
++	// among audio streams — in 3 of 11 captured sessions only the second
++	// audio is marked default, so playback starts there) and reports
++	// SubtitleStreamIndex -1 when the source carries no subtitle stream,
++	// 0 when it does.
++	audioStreamIndex := 0
++	subtitleStreamIndex := -1
++	if streams, ok := source["MediaStreams"].([]any); ok {
++		audioOrdinal := 0
++		audioDefaultFound := false
++		for _, raw := range streams {
++			stream, ok := raw.(map[string]any)
++			if !ok {
++				continue
++			}
++			switch stream["Type"] {
++			case "Audio":
++				if stream["IsDefault"] == true && !audioDefaultFound {
++					audioStreamIndex = audioOrdinal
++					audioDefaultFound = true
++				}
++				audioOrdinal++
++			case "Subtitle":
++				subtitleStreamIndex = 0
++			}
++		}
++	}
++	watch := watchTarget
++	if runtimeTicks, has := numericInt64(source["RunTimeTicks"]); has && runtimeTicks > 0 {
++		runtime := time.Duration(float64(runtimeTicks) / float64(upstreamActivityTicksPerSecond) * float64(time.Second))
++		if maxWatch := runtime - 30*time.Second; maxWatch < watch {
++			if maxWatch < 30*time.Second {
++				return keepaliveResult{}, false, fmt.Errorf("keepalive: item %s too short", itemID)
++			}
++			watch = maxWatch
++		}
++	}
++
++	if err := keepaliveSleep(ctx, 300*time.Millisecond, 1500*time.Millisecond); err != nil {
++		return keepaliveResult{}, false, err
++	}
++	// Media first, like Hills: the fetch is already streaming when Playing
++	// is reported a moment later.
++	resp, err := a.keepaliveFetchMedia(ctx, client, source, itemID, mediaSourceID)
++	if err != nil {
++		return keepaliveResult{}, false, err
++	}
++	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
++		status := resp.Status
++		resp.Body.Close()
++		return keepaliveResult{}, false, fmt.Errorf("keepalive: media fetch status %s", status)
++	}
++	bitrate, hasBitrate := numericInt64(source["Bitrate"])
++	if !hasBitrate || bitrate <= 0 {
++		bitrate = 1_000_000
++	}
++	mediaCtx, mediaCancel := context.WithCancel(ctx)
++	mediaDone := make(chan struct{})
++	go func() {
++		defer close(mediaDone)
++		paced := &keepalivePacedReader{ctx: mediaCtx, r: resp.Body, bitrate: bitrate, start: time.Now()}
++		_, _ = io.Copy(io.Discard, paced)
++	}()
++	finishMedia := func() {
++		mediaCancel()
++		_ = resp.Body.Close()
++		select {
++		case <-mediaDone:
++		case <-time.After(5 * time.Second):
++		}
++	}
++
++	// Hills buffers briefly before it reports Playing; the pull above is
++	// already flowing meanwhile, exactly as in the capture.
++	if err := keepaliveSleep(ctx, 800*time.Millisecond, 2500*time.Millisecond); err != nil {
++		finishMedia()
++		return keepaliveResult{}, false, err
++	}
++	playingBody := keepalivePlayingBody(itemID, mediaSourceID, playSessionID, 0, true, "", subtitleStreamIndex, audioStreamIndex)
++	if err := a.keepalivePost(ctx, client, "/Sessions/Playing", nil, playingBody); err != nil {
++		finishMedia()
++		return keepaliveResult{}, false, fmt.Errorf("keepalive: Playing rejected: %w", err)
++	}
++	a.logKeepaliveInfo("keepalive playing server=%s item=%s source=%s", keepaliveClientLabel(client), itemID, mediaSourceID)
++
++	startedAt := time.Now()
++	firstDelay := opts.progressInterval / 3
++	if firstDelay > keepaliveFirstProgressDelayMax {
++		firstDelay = keepaliveFirstProgressDelayMax
++	}
++	if firstDelay > watch/2 && watch > 0 {
++		firstDelay = watch / 2
++	}
++	if err := a.keepaliveProgressLoop(ctx, client, itemID, mediaSourceID, playSessionID, startedAt, watch, opts, firstDelay, subtitleStreamIndex, audioStreamIndex); err != nil {
++		a.keepaliveStopped(ctx, client, itemID, mediaSourceID, playSessionID, time.Since(startedAt), subtitleStreamIndex, audioStreamIndex)
++		finishMedia()
++		return keepaliveResult{}, true, err
++	}
++	watched := time.Since(startedAt)
++	a.keepaliveStopped(ctx, client, itemID, mediaSourceID, playSessionID, watched, subtitleStreamIndex, audioStreamIndex)
++	finishMedia()
++	// Removing the item from Continue Watching is a human-scale action
++	// after playback ends, not an immediate follower of Stopped.
++	_ = keepaliveSleep(ctx, 2*time.Second, 6*time.Second)
++	if err := a.keepaliveHideFromResume(ctx, client, userID, itemID); err != nil {
++		a.logKeepaliveWarn("keepalive HideFromResume failed server=%s item=%s: %s", keepaliveClientLabel(client), itemID, redactURLInError(err))
++	}
++	return keepaliveResult{ItemID: itemID, MediaSourceID: mediaSourceID, Watched: watched}, true, nil
++}
++
++func (a *App) keepaliveProgressLoop(ctx context.Context, client *UpstreamClient, itemID, mediaSourceID, playSessionID string, startedAt time.Time, watch time.Duration, opts keepaliveOptions, firstDelay time.Duration, subtitleStreamIndex, audioStreamIndex int) error {
++	delay := firstDelay
++	for {
++		timer := time.NewTimer(delay)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return ctx.Err()
++		case <-timer.C:
++		}
++		elapsed := time.Since(startedAt)
++		body := keepalivePlayingBody(itemID, mediaSourceID, playSessionID, keepaliveTicks(elapsed), false, "timeupdate", subtitleStreamIndex, audioStreamIndex)
++		if err := a.keepalivePost(ctx, client, "/Sessions/Playing/Progress", nil, body); err != nil {
++			return err
++		}
++		if elapsed >= watch {
++			return nil
++		}
++		delay = time.Duration(float64(opts.progressInterval) * (0.8 + 0.4*rand.Float64()))
++		if remaining := watch - elapsed; delay > remaining {
++			delay = remaining
++		}
++	}
++}
++
++func (a *App) keepaliveStopped(ctx context.Context, client *UpstreamClient, itemID, mediaSourceID, playSessionID string, watched time.Duration, subtitleStreamIndex, audioStreamIndex int) {
++	body := keepalivePlayingBody(itemID, mediaSourceID, playSessionID, keepaliveTicks(watched), false, "", subtitleStreamIndex, audioStreamIndex)
++	if err := a.keepalivePost(ctx, client, "/Sessions/Playing/Stopped", nil, body); err != nil {
++		a.logKeepaliveWarn("keepalive Stopped failed server=%s item=%s: %s", keepaliveClientLabel(client), itemID, redactURLInError(err))
++	}
++}
++
++func (a *App) keepaliveHideFromResume(ctx context.Context, client *UpstreamClient, userID, itemID string) error {
++	query := url.Values{}
++	query.Set("Hide", "true")
++	return a.keepalivePost(ctx, client, "/Users/"+userID+"/Items/"+itemID+"/HideFromResume", query, nil)
++}
++
++// keepalivePost sends one upstream session-event POST and tolerates the
++// empty 204 answers Emby returns for them (RequestJSON would fail decoding
++// an empty body, which is why the session forwards have their own helper).
++func (a *App) keepalivePost(ctx context.Context, client *UpstreamClient, path string, query url.Values, body any) error {
++	resp, err := client.doRequest(ctx, nil, http.MethodPost, path, query, body, client.requestHeaders(nil, a.Identity), false)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		return fmt.Errorf("keepalive: POST %s status %s", path, resp.Status)
++	}
++	return nil
++}
++
++func keepaliveTicks(elapsed time.Duration) int64 {
++	return int64(elapsed.Seconds() * float64(upstreamActivityTicksPerSecond))
++}
++
++// keepalivePlayingBody is the 21-field Hills session-event body captured
++// verbatim (values filled per attempt).
++func keepalivePlayingBody(itemID, mediaSourceID, playSessionID string, positionTicks int64, paused bool, eventName string, subtitleStreamIndex, audioStreamIndex int) map[string]any {
++	body := map[string]any{
++		"AudioStreamIndex":       audioStreamIndex,
++		"CanSeek":                true,
++		"IsMuted":                false,
++		"IsPaused":               paused,
++		"ItemId":                 itemID,
++		"MaxStreamingBitrate":    140000000,
++		"MediaSourceId":          mediaSourceID,
++		"PlayMethod":             "DirectStream",
++		"PlaySessionId":          playSessionID,
++		"PlaybackRate":           1,
++		"PlaybackStartTimeTicks": 0,
++		"PlaylistIndex":          0,
++		"PlaylistLength":         1,
++		"PositionTicks":          positionTicks,
++		"RepeatMode":             "RepeatNone",
++		"Shuffle":                false,
++		"SubtitleOffset":         0,
++		"SubtitleStreamIndex":    subtitleStreamIndex,
++		"VolumeLevel":            100,
++	}
++	if eventName != "" {
++		body["EventName"] = eventName
++	}
++	return body
++}
++
++// keepaliveIdentityQuery mirrors the identity parameters a real client puts
++// in its PlaybackInfo query string (Hills sends X-Emby-Client,
++// X-Emby-Client-Version, X-Emby-Device-Id, X-Emby-Device-Name and an
++// X-Emby-Authorization without a token). Tenant gateways refuse
++// PlaybackInfo for the items they serve through their hijack/resolution
++// path (410 "hijack playback required") when these are missing, even
++// though the same identity is present in the headers — the proxied
++// requests that succeed always carry them.
++func keepaliveIdentityQuery(query url.Values, client *UpstreamClient, identity *ClientIdentityService) {
++	headers := client.requestHeaders(nil, identity)
++	client.applyResidentIdentity(headers)
++	clientName := headers.Get("X-Emby-Client")
++	version := headers.Get("X-Emby-Client-Version")
++	deviceName := headers.Get("X-Emby-Device-Name")
++	deviceID := headers.Get("X-Emby-Device-Id")
++	if clientName != "" {
++		query.Set("X-Emby-Client", clientName)
++	}
++	if version != "" {
++		query.Set("X-Emby-Client-Version", version)
++	}
++	if deviceName != "" {
++		query.Set("X-Emby-Device-Name", deviceName)
++	}
++	if deviceID != "" {
++		query.Set("X-Emby-Device-Id", deviceID)
++	}
++	if clientName != "" && deviceID != "" {
++		query.Set("X-Emby-Authorization",
++			fmt.Sprintf(`Emby Client="%s", Device="%s", DeviceId="%s", Version="%s"`, clientName, deviceName, deviceID, version))
++	}
++	if language := headers.Get("Accept-Language"); language != "" {
++		query.Set("X-Emby-Language", language)
++	} else {
++		// Every real client sends a language (the captured Hills client
++		// sends zh-cn); an identity captured without one would otherwise
++		// be the only PlaybackInfo missing the parameter entirely.
++		query.Set("X-Emby-Language", "zh-cn")
++	}
++}
++
++// keepaliveFetchMedia opens the media stream. When PlaybackInfo carries a
++// DirectStreamUrl the request goes to it byte-for-byte — path and raw query
++// exactly as issued. The generic outbound path re-encodes the query and
++// appends parameters (api_key for streams, plus the PlaySessionId/UserId
++// defaults this used to add), which invalidates tenant-signed URLs: Lily
++// issues exp/ip/kid/session/sig/tenant parameters and answered every
++// rewritten fetch with 403, while the proxied byte-exact fetch redirects
++// fine (see prepareHopQuery, which preserves such URLs for the same
++// reason). Headers, redirect handling and auth recovery mirror
++// doRequestOnce; without a usable managed-media DirectStreamUrl (an
++// opaque endpoint like /smartstrm included) the standard stream shape
++// goes through doRequest, as the proxy hop does.
++func (a *App) keepaliveFetchMedia(ctx context.Context, client *UpstreamClient, source map[string]any, itemID, mediaSourceID string) (*http.Response, error) {
++	rawURL, _ := source["DirectStreamUrl"].(string)
++	if rawURL == "" {
++		return a.keepaliveFetchMediaFallback(ctx, client, source, itemID, mediaSourceID)
++	}
++	parsed, err := url.Parse(rawURL)
++	if err != nil || parsed.Path == "" {
++		return a.keepaliveFetchMediaFallback(ctx, client, source, itemID, mediaSourceID)
++	}
++	if !managedEmbyResourcePath(parsed.Path) {
++		// Not a managed Emby media path (e.g. HOHAI's /smartstrm endpoint):
++		// the proxy hop ignores the issued URL and fetches the standard
++		// stream address instead, so mirror that.
++		return a.keepaliveFetchMediaFallback(ctx, client, source, itemID, mediaSourceID)
++	}
++	path := parsed.EscapedPath()
++	if path == "" {
++		path = parsed.Path
++	}
++	auth := client.authSnapshot()
++	if err := client.validatePlaybackAuth(nil, auth); err != nil {
++		return nil, err
++	}
++	headers := client.requestHeaders(nil, a.Identity)
++	client.applyResidentIdentity(headers)
++	headers = prepareOutboundHeaders(headers, nil, auth, authModeNormal)
++	headers.Set("Range", "bytes=0-")
++	headers.Set("Accept-Encoding", keepaliveMediaAcceptEncoding)
++	httpClient := &http.Client{
++		Transport:     client.diagnosticTransport(ctx, string(authModeNormal)),
++		Timeout:       0,
++		CheckRedirect: client.redirectPolicyForMedia(true, authModeNormal, true),
++	}
++	var lastErr error
++	probed := false
++	for _, base := range client.streamBaseCandidates() {
++		target := strings.TrimRight(base, "/") + path
++		if parsed.RawQuery != "" {
++			target += "?" + parsed.RawQuery
++		}
++		if !probed {
++			probed = true
++			probeHeaders := cloneHeader(headers)
++			probeHeaders.Set("Range", keepaliveProbeRange)
++			probeHeaders.Set("Accept-Encoding", keepaliveProbeAcceptEncoding)
++			keepaliveProbeFetch(ctx, httpClient, target, probeHeaders)
++		}
++		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
++		if reqErr != nil {
++			return nil, reqErr
++		}
++		for key, values := range headers {
++			for _, value := range values {
++				req.Header.Add(key, value)
++			}
++		}
++		resp, doErr := httpClient.Do(req)
++		if doErr != nil {
++			if errors.Is(doErr, context.Canceled) || errors.Is(doErr, context.DeadlineExceeded) {
++				return nil, doErr
++			}
++			lastErr = doErr
++			continue
++		}
++		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
++			client.requestAuthRecovery()
++		}
++		return resp, nil
++	}
++	if lastErr == nil {
++		lastErr = errors.New("keepalive: no stream base available")
++	}
++	return nil, &redactedError{err: lastErr}
++}
++
++// keepaliveProbeFetch performs the bounded first-16MiB probe Hills sends
++// alongside the main pull. It is best-effort: any failure is ignored and
++// the real fetch proceeds (its own result decides the attempt).
++func keepaliveProbeFetch(ctx context.Context, httpClient *http.Client, target string, headers http.Header) {
++	probeCtx, cancel := context.WithTimeout(ctx, keepaliveProbeTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
++	if err != nil {
++		return
++	}
++	for key, values := range headers {
++		for _, value := range values {
++			req.Header.Add(key, value)
++		}
++	}
++	resp, err := httpClient.Do(req)
++	if err != nil {
++		return
++	}
++	defer resp.Body.Close()
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, keepaliveProbeMaxBytes+1))
++}
++
++// keepaliveFetchMediaFallback is the standard stream address through
++// doRequest, mirroring the proxy hop shape for sources whose issued
++// DirectStreamUrl is not a managed media path.
++func (a *App) keepaliveFetchMediaFallback(ctx context.Context, client *UpstreamClient, source map[string]any, itemID, mediaSourceID string) (*http.Response, error) {
++	headers := client.requestHeaders(nil, a.Identity)
++	client.applyResidentIdentity(headers)
++	streamPath, streamQuery := keepaliveStreamTarget(source, itemID, mediaSourceID, headers.Get("X-Emby-Device-Id"))
++	probeCtx, probeCancel := context.WithTimeout(ctx, keepaliveProbeTimeout)
++	probeHeaders := cloneHeader(headers)
++	probeHeaders.Set("Range", keepaliveProbeRange)
++	probeHeaders.Set("Accept-Encoding", keepaliveProbeAcceptEncoding)
++	if resp, err := client.doRequest(probeCtx, nil, http.MethodGet, streamPath, streamQuery, nil, probeHeaders, true); err == nil {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, keepaliveProbeMaxBytes+1))
++		resp.Body.Close()
++	}
++	probeCancel()
++	headers.Set("Range", "bytes=0-")
++	headers.Set("Accept-Encoding", keepaliveMediaAcceptEncoding)
++	return client.doRequest(ctx, nil, http.MethodGet, streamPath, streamQuery, nil, headers, true)
++}
++
++// keepaliveStreamTarget builds the standard stream address the proxy hop
++// uses when the PlaybackInfo answer carries no usable managed-media
++// DirectStreamUrl (no URL, or an opaque endpoint like /smartstrm): the
++// captured hop fetch sends MediaSourceId/Static/Tag/deviceId and lets
++// doRequest add the api_key for the stream.
++func keepaliveStreamTarget(source map[string]any, itemID, mediaSourceID, deviceID string) (string, url.Values) {
++	query := url.Values{}
++	query.Set("MediaSourceId", mediaSourceID)
++	query.Set("Static", "true")
++	query.Set("Tag", "")
++	if deviceID != "" {
++		query.Set("deviceId", deviceID)
++	}
++	container, _ := source["Container"].(string)
++	if container == "" {
++		container = "mkv"
++	}
++	return "/Videos/" + itemID + "/stream." + container, query
++}
++
++// keepalivePacedReader discards media at roughly the source bitrate, the
++// way a real player pulls a stream: bytes arrive no faster than playback
++// position advances. It is a pacing copy only; the bytes go nowhere.
++type keepalivePacedReader struct {
++	ctx     context.Context
++	r       io.Reader
++	bitrate int64
++	start   time.Time
++	read    int64
++}
++
++func (p *keepalivePacedReader) Read(buf []byte) (int, error) {
++	n, err := p.r.Read(buf)
++	if n > 0 {
++		p.read += int64(n)
++		target := time.Duration(float64(p.read*8) / float64(p.bitrate) * float64(time.Second))
++		wait := time.Until(p.start.Add(target))
++		if wait > 0 {
++			timer := time.NewTimer(wait)
++			select {
++			case <-p.ctx.Done():
++				timer.Stop()
++				if err == nil {
++					err = p.ctx.Err()
++				}
++			case <-timer.C:
++			}
++		}
++	}
++	return n, err
++}
+diff --git a/internal/backend/keepalive_test.go b/internal/backend/keepalive_test.go
+new file mode 100644
+index 0000000..b8374a0
+--- /dev/null
++++ b/internal/backend/keepalive_test.go
+@@ -0,0 +1,486 @@
++package backend
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++// newKeepaliveTestStore replaces the upstream test helper of the same
++// purpose (newUpstreamActivityTestStore), which upstream deleted along
++// with its activity-store tests; the sqlite entry points it used are
++// unchanged.
++func newKeepaliveTestStore(t *testing.T) (*UpstreamActivityStore, *sqliteDB, string) {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "upstream-activity.db")
++	db, err := openSQLite(path)
++	if err != nil {
++		t.Fatalf("open sqlite: %v", err)
++	}
++	t.Cleanup(func() { _ = closeSQLite(db) })
++	store, err := NewUpstreamActivityStore(db)
++	if err != nil {
++		t.Fatalf("NewUpstreamActivityStore: %v", err)
++	}
++	if store == nil {
++		t.Fatal("NewUpstreamActivityStore returned nil for a live DB")
++	}
++	return store, db, path
++}
++
++func TestKeepalivePlannerRandomWindowPerCycle(t *testing.T) {
++	planner := newKeepalivePlanner()
++	jitter := 0.5
++	planner.jitter = func() float64 { return jitter }
++
++	due := time.Date(2027, 1, 31, 12, 0, 0, 0, time.UTC)
++	interval := 30 * 24 * time.Hour
++
++	runAt := planner.nextRun("srv1", 1000, due, interval, due.Add(-48*time.Hour))
++	if want := due.Add(-12 * time.Hour); !runAt.Equal(want) {
++		t.Fatalf("runAt=%v, want %v (midpoint of the 24h pre-due window)", runAt, want)
++	}
++	if again := planner.nextRun("srv1", 1000, due, interval, due.Add(-time.Hour)); !again.Equal(runAt) {
++		t.Fatalf("same cycle must keep its drawn instant: %v != %v", again, runAt)
++	}
++
++	// A new cycle (advanced reference) redraws from the window.
++	jitter = 0.25
++	next := planner.nextRun("srv1", 2000, due.Add(30*24*time.Hour), interval, due)
++	if want := due.Add(30*24*time.Hour - 18*time.Hour); !next.Equal(want) {
++		t.Fatalf("new cycle runAt=%v, want %v", next, want)
++	}
++
++	// Short intervals cap the window at half the interval.
++	short := planner.nextRun("srv2", 1, due, 24*time.Hour, due.Add(-48*time.Hour))
++	if want := due.Add(-9 * time.Hour); !short.Equal(want) {
++		t.Fatalf("short interval runAt=%v, want %v (12h window at jitter 0.25)", short, want)
++	}
++
++	// Already overdue when first planned: within 30s, not on the tick boundary.
++	jitter = 0.5
++	now := due.Add(72 * time.Hour)
++	overdue := planner.nextRun("srv3", 1, due, interval, now)
++	if overdue.Before(now) || overdue.After(now.Add(30*time.Second)) {
++		t.Fatalf("overdue runAt=%v outside [now, now+30s]", overdue)
++	}
++
++	// Failure retry lands 1–4 hours out.
++	planner.retryLater("srv3", now)
++	retried := planner.nextRun("srv3", 1, due, interval, now)
++	if retried.Before(now.Add(time.Hour)) || retried.After(now.Add(4*time.Hour)) {
++		t.Fatalf("retry runAt=%v outside [now+1h, now+4h]", retried)
++	}
++
++	planner.clear("srv3")
++	jitter = 0
++	redrawn := planner.nextRun("srv3", 1, due, interval, now)
++	if redrawn.Before(now) || redrawn.After(now.Add(30*time.Second)) {
++		t.Fatalf("redrawn overdue runAt=%v outside [now, now+30s]", redrawn)
++	}
++}
++
++type keepaliveFakeUpstream struct {
++	mu sync.Mutex
++
++	order          []string
++	playbackBody   map[string]any
++	playbackUserID string
++	playbackQuery  url.Values
++	playingBody    map[string]any
++	progressBodies []map[string]any
++	stoppedBody    map[string]any
++	hideQuery      url.Values
++	usersMeQuery   url.Values
++	mediaRanges    []string
++	mediaRawQuery  string
++	mediaUA        string
++	mediaEncs      []string
++}
++
++func (f *keepaliveFakeUpstream) record(event string) {
++	f.mu.Lock()
++	f.order = append(f.order, event)
++	f.mu.Unlock()
++}
++
++func (f *keepaliveFakeUpstream) handler() http.Handler {
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /Users/up-user-1", func(w http.ResponseWriter, r *http.Request) {
++		f.record("users-me")
++		f.mu.Lock()
++		f.usersMeQuery = r.URL.Query()
++		f.mu.Unlock()
++		writeJSON(w, http.StatusOK, map[string]any{"Id": "up-user-1"})
++	})
++	mux.HandleFunc("GET /Users/up-user-1/Items", func(w http.ResponseWriter, r *http.Request) {
++		f.record("items")
++		writeJSON(w, http.StatusOK, map[string]any{
++			"Items":            []any{map[string]any{"Id": "item1"}},
++			"TotalRecordCount": 1,
++		})
++	})
++	mux.HandleFunc("POST /Items/item1/PlaybackInfo", func(w http.ResponseWriter, r *http.Request) {
++		f.record("playback-info")
++		raw, _ := io.ReadAll(r.Body)
++		var body map[string]any
++		_ = json.Unmarshal(raw, &body)
++		f.mu.Lock()
++		f.playbackBody = body
++		f.playbackUserID = r.URL.Query().Get("UserId")
++		f.playbackQuery = r.URL.Query()
++		f.mu.Unlock()
++		writeJSON(w, http.StatusOK, map[string]any{
++			"PlaySessionId": "ps-up-1",
++			"MediaSources": []any{map[string]any{
++				"Id":                   "ms1",
++				"DirectStreamUrl":      "/Videos/item1/stream.mkv?MediaSourceId=ms1&sig=keep-me&exp=9999999999",
++				"Bitrate":              2_000_000,
++				"RunTimeTicks":         3600 * 10_000_000,
++				"SupportsDirectStream": true,
++				"MediaStreams": []any{
++					map[string]any{"Type": "Audio", "IsDefault": false},
++					map[string]any{"Type": "Audio", "IsDefault": true},
++					map[string]any{"Type": "Subtitle", "IsDefault": false},
++				},
++			}},
++		})
++	})
++	mux.HandleFunc("GET /Videos/item1/stream.mkv", func(w http.ResponseWriter, r *http.Request) {
++		f.record("media")
++		f.mu.Lock()
++		f.mediaRanges = append(f.mediaRanges, r.Header.Get("Range"))
++		f.mediaRawQuery = r.URL.RawQuery
++		f.mediaUA = r.Header.Get("User-Agent")
++		f.mediaEncs = append(f.mediaEncs, r.Header.Get("Accept-Encoding"))
++		f.mu.Unlock()
++		w.Header().Set("Content-Type", "video/x-matroska")
++		w.WriteHeader(http.StatusPartialContent)
++		_, _ = w.Write([]byte(strings.Repeat("x", 2<<20)))
++	})
++	session := func(name string, store func(body map[string]any)) http.HandlerFunc {
++		return func(w http.ResponseWriter, r *http.Request) {
++			f.record(name)
++			raw, _ := io.ReadAll(r.Body)
++			var body map[string]any
++			_ = json.Unmarshal(raw, &body)
++			f.mu.Lock()
++			store(body)
++			f.mu.Unlock()
++			w.WriteHeader(http.StatusNoContent)
++		}
++	}
++	mux.HandleFunc("POST /Sessions/Playing", session("playing", func(body map[string]any) { f.playingBody = body }))
++	mux.HandleFunc("POST /Sessions/Playing/Progress", session("progress", func(body map[string]any) {
++		f.progressBodies = append(f.progressBodies, body)
++	}))
++	mux.HandleFunc("POST /Sessions/Playing/Stopped", session("stopped", func(body map[string]any) { f.stoppedBody = body }))
++	mux.HandleFunc("POST /Users/up-user-1/Items/item1/HideFromResume", func(w http.ResponseWriter, r *http.Request) {
++		f.record("hide")
++		f.mu.Lock()
++		f.hideQuery = r.URL.Query()
++		f.mu.Unlock()
++		writeJSON(w, http.StatusOK, map[string]any{"HideFromResume": true})
++	})
++	return mux
++}
++
++func newKeepaliveFakeClient(t *testing.T, fake *keepaliveFakeUpstream) (*UpstreamClient, *httptest.Server) {
++	t.Helper()
++	srv := httptest.NewServer(fake.handler())
++	t.Cleanup(srv.Close)
++	cfg := UpstreamConfig{
++		ID: "srv1", Name: "Fixture", URL: srv.URL, SpoofClient: "custom",
++		CustomUserAgent: "Hills Windows/1.7.2 (windows; 26100.ge_release.240331-1435)",
++		CustomClient:    "Hills Windows", CustomClientVersion: "1.7.2",
++		CustomDeviceName: "Win11", CustomDeviceId: "2a90d4cb23597dc7a811101a1ad43a24",
++	}
++	client := newUpstreamClient(Config{}, cfg, 0, nil)
++	client.setOnline("up-token", "up-user-1")
++	return client, srv
++}
++
++func TestPlayKeepaliveSessionAgainstFakeUpstream(t *testing.T) {
++	oldJitter := keepaliveDelayJitter
++	keepaliveDelayJitter = func(_, _ time.Duration) time.Duration { return 0 }
++	t.Cleanup(func() { keepaliveDelayJitter = oldJitter })
++
++	fake := &keepaliveFakeUpstream{}
++	client, _ := newKeepaliveFakeClient(t, fake)
++	app := &App{Identity: NewClientIdentityService()}
++
++	result, err := app.playKeepaliveSession(context.Background(), client, "up-user-1", 1200*time.Millisecond, keepaliveOptions{
++		progressInterval: 250 * time.Millisecond,
++		maxCandidates:    3,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if result.ItemID != "item1" || result.MediaSourceID != "ms1" {
++		t.Fatalf("unexpected result: %+v", result)
++	}
++	if result.Watched < time.Second {
++		t.Fatalf("watched=%v, want >= 1s", result.Watched)
++	}
++
++	fake.mu.Lock()
++	defer fake.mu.Unlock()
++	indexOf := func(event string) int {
++		for i, name := range fake.order {
++			if name == event {
++				return i
++			}
++		}
++		return -1
++	}
++	if indexOf("playback-info") < 0 || indexOf("media") < 0 || indexOf("playing") < 0 {
++		t.Fatalf("missing events in order %v", fake.order)
++	}
++	if indexOf("users-me") < 0 || indexOf("users-me") > indexOf("playback-info") {
++		t.Fatalf("connect-time Users/Me must precede PlaybackInfo: %v", fake.order)
++	}
++	if fake.usersMeQuery.Get("X-Emby-Client") != "Hills Windows" {
++		t.Fatalf("Users/Me must carry the client identity in the query like Hills: %v", fake.usersMeQuery)
++	}
++	if !(indexOf("playback-info") < indexOf("media") && indexOf("media") < indexOf("playing")) {
++		t.Fatalf("Hills order is PlaybackInfo -> media -> Playing, got %v", fake.order)
++	}
++	if indexOf("stopped") < indexOf("playing") || indexOf("hide") < indexOf("stopped") {
++		t.Fatalf("event order wrong: %v", fake.order)
++	}
++
++	profile, _ := fake.playbackBody["DeviceProfile"].(map[string]any)
++	if profile["MaxStreamingBitrate"] != float64(200_000_000) {
++		t.Fatalf("DeviceProfile not the Hills one: %v", fake.playbackBody)
++	}
++	if subs, _ := profile["SubtitleProfiles"].([]any); len(subs) != 32 {
++		t.Fatalf("DeviceProfile SubtitleProfiles must match the captured Hills profile (32), got %d", len(subs))
++	}
++	if fake.playbackUserID != "up-user-1" {
++		t.Fatalf("PlaybackInfo UserId=%q, want up-user-1", fake.playbackUserID)
++	}
++	if fake.playbackBody["UserId"] != "up-user-1" {
++		t.Fatalf("PlaybackInfo body UserId=%v, want up-user-1", fake.playbackBody["UserId"])
++	}
++	if fake.playbackBody["IsPlayback"] != true || fake.playbackQuery.Get("IsPlayback") != "" {
++		t.Fatalf("IsPlayback must ride in the body like the proxied shape, not the query: body=%v query=%v",
++			fake.playbackBody["IsPlayback"], fake.playbackQuery.Get("IsPlayback"))
++	}
++	if fake.playbackQuery.Get("X-Emby-Client") != "Hills Windows" ||
++		fake.playbackQuery.Get("X-Emby-Client-Version") != "1.7.2" ||
++		fake.playbackQuery.Get("X-Emby-Device-Id") == "" ||
++		fake.playbackQuery.Get("X-Emby-Device-Name") != "Win11" ||
++		fake.playbackQuery.Get("X-Emby-Language") != "zh-cn" {
++		t.Fatalf("PlaybackInfo must mirror the client identity query parameters: %v", fake.playbackQuery)
++	}
++	if !strings.Contains(fake.playbackQuery.Get("X-Emby-Authorization"), `Client="Hills Windows"`) {
++		t.Fatalf("PlaybackInfo query X-Emby-Authorization must name the client: %v", fake.playbackQuery)
++	}
++	if fake.playingBody["IsPaused"] != true || fake.playingBody["PositionTicks"] != float64(0) {
++		t.Fatalf("Playing must start paused at 0 like Hills: %v", fake.playingBody)
++	}
++	if fake.playingBody["PlayMethod"] != "DirectStream" || fake.playingBody["PlaySessionId"] != "ps-up-1" || fake.playingBody["MediaSourceId"] != "ms1" {
++		t.Fatalf("Playing identity fields wrong: %v", fake.playingBody)
++	}
++	if fake.playingBody["SubtitleStreamIndex"] != float64(0) {
++		t.Fatalf("SubtitleStreamIndex=%v, want 0 (fake source has a subtitle stream)", fake.playingBody["SubtitleStreamIndex"])
++	}
++	if fake.playingBody["AudioStreamIndex"] != float64(1) {
++		t.Fatalf("AudioStreamIndex=%v, want 1 (second audio is the default)", fake.playingBody["AudioStreamIndex"])
++	}
++	if len(fake.progressBodies) < 2 {
++		t.Fatalf("want >=2 progress reports, got %d", len(fake.progressBodies))
++	}
++	prev := int64(-1)
++	for _, body := range fake.progressBodies {
++		if body["EventName"] != "timeupdate" || body["IsPaused"] != false {
++			t.Fatalf("progress shape wrong: %v", body)
++		}
++		pos, _ := body["PositionTicks"].(float64)
++		if int64(pos) <= prev {
++			t.Fatalf("progress positions must increase: %v", fake.progressBodies)
++		}
++		prev = int64(pos)
++	}
++	if _, has := fake.stoppedBody["EventName"]; has {
++		t.Fatalf("Stopped must not carry EventName: %v", fake.stoppedBody)
++	}
++	if len(fake.mediaRanges) != 2 || fake.mediaRanges[0] != "bytes=0-16777215" || fake.mediaRanges[1] != "bytes=0-" {
++		t.Fatalf("media ranges=%v, want the bounded probe then the open-ended pull", fake.mediaRanges)
++	}
++	if len(fake.mediaEncs) != 2 || fake.mediaEncs[0] != "gzip, deflate" || fake.mediaEncs[1] != "deflate, gzip, br, zstd" {
++		t.Fatalf("media Accept-Encodings=%v, want probe then main Hills values", fake.mediaEncs)
++	}
++	if fake.mediaRawQuery != "MediaSourceId=ms1&sig=keep-me&exp=9999999999" {
++		t.Fatalf("media URL must be fetched byte-for-byte as issued (signed URLs break when rewritten): %q", fake.mediaRawQuery)
++	}
++	if !strings.Contains(fake.mediaUA, "Hills Windows") {
++		t.Fatalf("media UA must be the configured identity: %q", fake.mediaUA)
++	}
++	if fake.hideQuery.Get("Hide") != "true" {
++		t.Fatalf("HideFromResume Hide=%q, want true", fake.hideQuery.Get("Hide"))
++	}
++}
++
++func TestKeepaliveDueCases(t *testing.T) {
++	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
++	policy := UpstreamActivityPolicy{Enabled: true, IntervalUnit: "days", IntervalValue: 1, MinWatchSeconds: 600}
++
++	// No evidence at all: first keepalive is due now under reference 0.
++	view := ComputeUpstreamActivityView(policy, UpstreamActivitySummary{}, now.UnixMilli(), true)
++	if view.ReferenceAt != nil || view.DueAt != nil {
++		t.Fatalf("fixture view must have no reference/due: %+v", view)
++	}
++	ref, due, interval := keepaliveDue(policy, view, now)
++	if ref != 0 || !due.Equal(now) || interval != 24*time.Hour {
++		t.Fatalf("no-reference due = (%d, %v, %v), want (0, now, 24h)", ref, due, interval)
++	}
++
++	// Qualified watch 12h ago with a 1-day interval: due in 12h.
++	qualified := now.Add(-12 * time.Hour).UnixMilli()
++	summary := UpstreamActivitySummary{LastQualifiedAt: &qualified}
++	view = ComputeUpstreamActivityView(policy, summary, now.UnixMilli(), true)
++	ref, due, interval = keepaliveDue(policy, view, now)
++	if ref != qualified || !due.Equal(now.Add(12*time.Hour)) || interval != 24*time.Hour {
++		t.Fatalf("qualified due = (%d, %v, %v), want (%d, now+12h, 24h)", ref, due, interval, qualified)
++	}
++
++	// Manual reference only.
++	manual := now.Add(-2 * time.Hour).UnixMilli()
++	manualPolicy := policy
++	manualPolicy.ManualReferenceAt = &manual
++	view = ComputeUpstreamActivityView(manualPolicy, UpstreamActivitySummary{}, now.UnixMilli(), true)
++	ref, due, _ = keepaliveDue(manualPolicy, view, now)
++	if ref != manual || !due.Equal(now.Add(22*time.Hour)) {
++		t.Fatalf("manual due = (%d, %v), want (%d, now+22h)", ref, due, manual)
++	}
++
++	// Future qualified reference: the tick's guard (reference present, no
++	// due) must reject it rather than guess a run time.
++	future := now.Add(time.Hour).UnixMilli()
++	view = ComputeUpstreamActivityView(policy, UpstreamActivitySummary{LastQualifiedAt: &future}, now.UnixMilli(), true)
++	if view.ReferenceAt == nil || view.DueAt != nil {
++		t.Fatalf("future-reference view = %+v, want reference set and due nil", view)
++	}
++}
++
++func TestKeepaliveExecutionsAreSerialized(t *testing.T) {
++	oldExtra, oldInterval, oldJitter := keepaliveWatchExtra, keepaliveProgressInterval, keepaliveDelayJitter
++	keepaliveWatchExtra = func() time.Duration { return 0 }
++	keepaliveProgressInterval = 250 * time.Millisecond
++	keepaliveDelayJitter = func(_, _ time.Duration) time.Duration { return 0 }
++	t.Cleanup(func() {
++		keepaliveWatchExtra = oldExtra
++		keepaliveProgressInterval = oldInterval
++		keepaliveDelayJitter = oldJitter
++	})
++
++	fake := &keepaliveFakeUpstream{}
++	srv := httptest.NewServer(fake.handler())
++	t.Cleanup(srv.Close)
++	store, _, _ := newKeepaliveTestStore(t)
++	const scope = "scope-keepalive-serial"
++	if _, err := store.EnsureScope("srv1", scope, time.Now().UnixMilli()); err != nil {
++		t.Fatal(err)
++	}
++	upstreamCfg := UpstreamConfig{
++		ID: "srv1", Name: "Fixture", URL: srv.URL, SpoofClient: "custom",
++		CustomUserAgent: "Hills Windows/1.7.2 (windows; 26100.ge_release.240331-1435)",
++		CustomClient:    "Hills Windows", CustomClientVersion: "1.7.2",
++		CustomDeviceName: "Win11", CustomDeviceId: "2a90d4cb23597dc7a811101a1ad43a24",
++	}
++	pool := NewUpstreamPool(Config{Upstream: []UpstreamConfig{upstreamCfg}}, nil)
++	pool.ClientByID("srv1").setOnline("up-token", "up-user-1")
++	app := &App{Upstream: pool, UpstreamActivity: store, Identity: NewClientIdentityService()}
++	policy := UpstreamActivityPolicy{Enabled: true, IntervalUnit: "days", IntervalValue: 30, MinWatchSeconds: 1}
++
++	var wg sync.WaitGroup
++	results := make([]bool, 2)
++	for i := range results {
++		wg.Add(1)
++		go func(slot int) {
++			defer wg.Done()
++			results[slot] = app.executeKeepaliveForServer(context.Background(), "srv1", scope, policy)
++		}(i)
++	}
++	wg.Wait()
++	for i, ok := range results {
++		if !ok {
++			t.Fatalf("execution %d must succeed against the fake upstream", i)
++		}
++	}
++
++	fake.mu.Lock()
++	defer fake.mu.Unlock()
++	var sessionEvents []string
++	for _, event := range fake.order {
++		if event == "playing" || event == "stopped" || event == "hide" {
++			sessionEvents = append(sessionEvents, event)
++		}
++	}
++	want := []string{"playing", "stopped", "hide", "playing", "stopped", "hide"}
++	if strings.Join(sessionEvents, ",") != strings.Join(want, ",") {
++		t.Fatalf("executions overlapped or misordered: %v (all: %v)", sessionEvents, fake.order)
++	}
++}
++
++func TestExecuteKeepaliveForServerRecordsQualifiedWatch(t *testing.T) {
++	oldExtra, oldInterval, oldJitter := keepaliveWatchExtra, keepaliveProgressInterval, keepaliveDelayJitter
++	keepaliveWatchExtra = func() time.Duration { return 0 }
++	keepaliveProgressInterval = 250 * time.Millisecond
++	keepaliveDelayJitter = func(_, _ time.Duration) time.Duration { return 0 }
++	t.Cleanup(func() {
++		keepaliveWatchExtra = oldExtra
++		keepaliveProgressInterval = oldInterval
++		keepaliveDelayJitter = oldJitter
++	})
++
++	fake := &keepaliveFakeUpstream{}
++	srv := httptest.NewServer(fake.handler())
++	t.Cleanup(srv.Close)
++
++	store, _, _ := newKeepaliveTestStore(t)
++	const scope = "scope-keepalive-test"
++	nowMs := time.Now().UnixMilli()
++	if _, err := store.EnsureScope("srv1", scope, nowMs); err != nil {
++		t.Fatal(err)
++	}
++
++	upstreamCfg := UpstreamConfig{
++		ID: "srv1", Name: "Fixture", URL: srv.URL, SpoofClient: "custom",
++		CustomUserAgent: "Hills Windows/1.7.2 (windows; 26100.ge_release.240331-1435)",
++		CustomClient:    "Hills Windows", CustomClientVersion: "1.7.2",
++		CustomDeviceName: "Win11", CustomDeviceId: "2a90d4cb23597dc7a811101a1ad43a24",
++	}
++	pool := NewUpstreamPool(Config{Upstream: []UpstreamConfig{upstreamCfg}}, nil)
++	client := pool.ClientByID("srv1")
++	if client == nil {
++		t.Fatal("pool must contain srv1")
++	}
++	client.setOnline("up-token", "up-user-1")
++
++	app := &App{
++		Upstream:         pool,
++		UpstreamActivity: store,
++		Identity:         NewClientIdentityService(),
++	}
++	policy := UpstreamActivityPolicy{Enabled: true, IntervalUnit: "days", IntervalValue: 30, MinWatchSeconds: 1}
++	if !app.executeKeepaliveForServer(context.Background(), "srv1", scope, policy) {
++		t.Fatal("executeKeepaliveForServer must succeed against the fake upstream")
++	}
++	summary, found, err := store.Read("srv1", scope)
++	if err != nil || !found {
++		t.Fatalf("summary found=%v err=%v", found, err)
++	}
++	if summary.LastQualifiedAt == nil || summary.LastActivityAt == nil {
++		t.Fatalf("qualified/activity timestamps must be recorded: %+v", summary)
++	}
++}
+diff --git a/internal/backend/server.go b/internal/backend/server.go
+index ef5237e..38036e4 100644
+--- a/internal/backend/server.go
++++ b/internal/backend/server.go
+@@ -144,6 +144,13 @@ type App struct {
+ 	evictCtx    context.Context
+ 	evictCancel context.CancelFunc
+ 	evictWG     sync.WaitGroup
++	// keepaliveCancel/WG own the automatic-keepalive loop the same way
++	// (keepalive.go); Close cancels it so no playback outlives the stores.
++	// keepaliveMu serializes executions: at most one upstream is ever
++	// playing keepalive at a time.
++	keepaliveCancel context.CancelFunc
++	keepaliveWG     sync.WaitGroup
++	keepaliveMu     sync.Mutex
+ }
+ 
+ func NewApp() (*App, error) {
+@@ -369,6 +376,10 @@ func (a *App) closeAll() error {
+ 		a.evictCancel()
+ 	}
+ 	a.evictWG.Wait()
++	if a.keepaliveCancel != nil {
++		a.keepaliveCancel()
++	}
++	a.keepaliveWG.Wait()
+ 	if a.bgWorkCancel != nil {
+ 		a.bgWorkCancel()
+ 	}
+@@ -540,6 +551,16 @@ func (a *App) Run() error {
+ 		}
+ 	}()
+ 
++	// Automatic keepalive playback, tracked like the eviction loop so
++	// Close (and the shutdown drain below) stops it before the stores go.
++	keepaliveCtx, keepaliveCancel := context.WithCancel(context.Background())
++	a.keepaliveCancel = keepaliveCancel
++	a.keepaliveWG.Add(1)
++	go func() {
++		defer a.keepaliveWG.Done()
++		a.runKeepaliveLoop(keepaliveCtx)
++	}()
++
+ 	// Graceful shutdown on SIGINT/SIGTERM
+ 	shutdownCh := make(chan os.Signal, 1)
+ 	signal.Notify(shutdownCh, os.Interrupt, syscall.SIGTERM)
+@@ -551,6 +572,9 @@ func (a *App) Run() error {
+ 		if a.evictCancel != nil {
+ 			a.evictCancel()
+ 		}
++		if a.keepaliveCancel != nil {
++			a.keepaliveCancel()
++		}
+ 		a.Upstream.stopHealthChecks()
+ 	}, a.Logger)
+ }
+diff --git a/public/admin-activity.js b/public/admin-activity.js
+index a364aeb..1be2ad3 100644
+--- a/public/admin-activity.js
++++ b/public/admin-activity.js
+@@ -34,7 +34,7 @@
+   var FILTER_VALUES = ['all', 'attention'].concat(STATE_KEYS);
+   var SORT_VALUES = ['default', 'risk'];
+ 
+-  var DISCLAIMER = '仅为本代理观测到的播放提醒，不代表上游账号保活成功，也不会自动播放。';
++  var DISCLAIMER = '仅为本代理观测到的播放提醒；已启用自动保活的节点会按上方设置静默播放保活，不代表上游账号保活成功。';
+ 
+   // --- generic helpers -----------------------------------------------------
+ 
+diff --git a/public/admin.html b/public/admin.html
+index df3949f..8e855c7 100644
+--- a/public/admin.html
++++ b/public/admin.html
+@@ -761,7 +761,7 @@
+           <div v-for="line in activityDetail" :key="line.label"><span class="text-slate-400">{{ line.label }}：</span><span :title="line.title">{{ line.value }}</span></div>
+         </div>
+         <div class="space-y-2">
+-          <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="activityDialog.form.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"> 启用保活提醒（默认关闭）</label>
++          <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="activityDialog.form.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"> 启用保活提醒/自动保活（默认关闭）</label>
+           <div class="flex items-center space-x-2 text-sm">
+             <span class="text-slate-500">周期</span>
+             <input type="number" v-model="activityDialog.form.intervalValue" min="1" :max="activityDialog.form.intervalUnit === 'months' ? 120 : 3650" class="w-16 px-2 py-1 border rounded-lg outline-none">
