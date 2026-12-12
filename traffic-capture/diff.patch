@@ -1,0 +1,1683 @@
+diff --git a/internal/backend/handlers_admin_capture.go b/internal/backend/handlers_admin_capture.go
+new file mode 100644
+index 0000000..cde0627
+--- /dev/null
++++ b/internal/backend/handlers_admin_capture.go
+@@ -0,0 +1,98 @@
++package backend
++
++import (
++	"errors"
++	"net/http"
++	"path/filepath"
++)
++
++// Admin API for the opt-in traffic capture (traffic_capture.go). Starting a
++// session records full client/upstream playback traffic for later keepalive
++// development; it never contacts an upstream by itself. Every endpoint is
++// admin-only behind requireAdmin, and the download endpoint only serves files
++// the capture store resolved inside its own dated tree.
++
++// trafficCaptureForAdmin returns the App capture store or answers 503 when the
++// App was built without one (minimal test fixtures).
++func (a *App) trafficCaptureForAdmin(w http.ResponseWriter) *TrafficCapture {
++	if a == nil || a.TrafficCapture == nil {
++		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "traffic capture unavailable"})
++		return nil
++	}
++	return a.TrafficCapture
++}
++
++func (a *App) handleAdminTrafficCaptureStatus(w http.ResponseWriter, r *http.Request) {
++	capture := a.trafficCaptureForAdmin(w)
++	if capture == nil {
++		return
++	}
++	writeJSON(w, http.StatusOK, capture.Status())
++}
++
++func (a *App) handleAdminTrafficCaptureStart(w http.ResponseWriter, r *http.Request) {
++	capture := a.trafficCaptureForAdmin(w)
++	if capture == nil {
++		return
++	}
++	status, err := capture.Start()
++	if err != nil {
++		if errors.Is(err, ErrTrafficCaptureRunning) {
++			writeJSON(w, http.StatusConflict, map[string]any{"error": "traffic capture already running", "capture": status})
++			return
++		}
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
++		return
++	}
++	if a.Logger != nil {
++		a.Logger.Infof("Traffic capture started: session=%s file=%s", status.SessionID, status.File)
++	}
++	writeJSON(w, http.StatusOK, status)
++}
++
++func (a *App) handleAdminTrafficCaptureStop(w http.ResponseWriter, r *http.Request) {
++	capture := a.trafficCaptureForAdmin(w)
++	if capture == nil {
++		return
++	}
++	status, err := capture.Stop()
++	if err != nil {
++		if errors.Is(err, ErrTrafficCaptureNotRunning) {
++			writeJSON(w, http.StatusConflict, map[string]any{"error": "traffic capture not running", "capture": status})
++			return
++		}
++		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
++		return
++	}
++	if a.Logger != nil {
++		a.Logger.Infof("Traffic capture stopped: session=%s file=%s records=%d", status.SessionID, status.File, status.Records)
++	}
++	writeJSON(w, http.StatusOK, status)
++}
++
++func (a *App) handleAdminTrafficCaptureSessions(w http.ResponseWriter, r *http.Request) {
++	capture := a.trafficCaptureForAdmin(w)
++	if capture == nil {
++		return
++	}
++	sessions := capture.List()
++	if sessions == nil {
++		sessions = []TrafficCaptureFileInfo{}
++	}
++	writeJSON(w, http.StatusOK, sessions)
++}
++
++func (a *App) handleAdminTrafficCaptureDownload(w http.ResponseWriter, r *http.Request) {
++	capture := a.trafficCaptureForAdmin(w)
++	if capture == nil {
++		return
++	}
++	path, err := capture.Resolve(r.URL.Query().Get("file"))
++	if err != nil {
++		writeJSON(w, http.StatusNotFound, map[string]any{"error": "capture file not found"})
++		return
++	}
++	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
++	w.Header().Set("Content-Disposition", "attachment; filename=\""+filepath.Base(path)+"\"")
++	http.ServeFile(w, r, path)
++}
+diff --git a/internal/backend/middleware.go b/internal/backend/middleware.go
+index e33aacb..058e695 100644
+--- a/internal/backend/middleware.go
++++ b/internal/backend/middleware.go
+@@ -1,6 +1,7 @@
+ package backend
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"fmt"
+ 	"net"
+@@ -25,6 +26,18 @@ type statusCapture struct {
+ 	http.ResponseWriter
+ 	status int
+ 	wrote  bool
++	// bytesWritten counts response bytes so a traffic capture can show how
++	// much media a client actually pulled; the counter is inert otherwise.
++	bytesWritten int64
++	// Traffic-capture response tee (nil unless a capture session records
++	// this request): written bytes are copied into captureBuf up to the
++	// capture cap, but only when the response is capturable (JSON/text);
++	// media payloads are counted above and never buffered.
++	captureBuf       *bytes.Buffer
++	capturePath      string
++	captureDecided   bool
++	captureBody      bool
++	captureTruncated bool
+ }
+ 
+ func (sc *statusCapture) Unwrap() http.ResponseWriter { return sc.ResponseWriter }
+@@ -42,7 +55,36 @@ func (sc *statusCapture) Write(b []byte) (int, error) {
+ 		sc.status = http.StatusOK
+ 		sc.wrote = true
+ 	}
+-	return sc.ResponseWriter.Write(b)
++	n, err := sc.ResponseWriter.Write(b)
++	sc.bytesWritten += int64(n)
++	if sc.captureBuf != nil && n > 0 {
++		if !sc.captureDecided {
++			contentType := sc.Header().Get("Content-Type")
++			if contentType == "" {
++				sniff := b[:n]
++				if len(sniff) > 512 {
++					sniff = sniff[:512]
++				}
++				contentType = http.DetectContentType(sniff)
++			}
++			sc.captureBody = capturableResponseBody(contentType, sc.capturePath)
++			sc.captureDecided = true
++		}
++		if sc.captureBody {
++			written := b[:n]
++			remaining := trafficCaptureMaxBodyBytes - sc.captureBuf.Len()
++			switch {
++			case remaining >= n:
++				sc.captureBuf.Write(written)
++			case remaining > 0:
++				sc.captureBuf.Write(written[:remaining])
++				sc.captureTruncated = true
++			default:
++				sc.captureTruncated = true
++			}
++		}
++	}
++	return n, err
+ }
+ 
+ func (sc *statusCapture) Flush() {
+@@ -85,7 +127,7 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+ 		trace := newOutboundTrace()
+ 		w.Header().Set(traceIDHeader, trace.id)
+ 		r = r.WithContext(context.WithValue(r.Context(), outboundTraceKey{}, trace))
+-		if a.Logger == nil || r.URL.Path == "/favicon.ico" {
++		if r.URL.Path == "/favicon.ico" {
+ 			next.ServeHTTP(w, r)
+ 			return
+ 		}
+@@ -109,17 +151,71 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+ 		start := time.Now()
+ 		tokenSource := identifyTokenSource(r)
+ 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
+-		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, r.URL.Path, tokenSource, trace.id)
++		// Traffic capture (opt-in, see traffic_capture.go): snapshot the body
++		// before the handler consumes it, restoring the full stream either
++		// way, credentials included — the file is administrator-only. When
++		// capture is off this is one atomic load and nothing else changes.
++		captureOn := a.TrafficCapture.Enabled()
++		var captureBody []byte
++		var captureBodyTruncated bool
++		if captureOn {
++			sc.captureBuf = new(bytes.Buffer)
++			sc.capturePath = r.URL.Path
++			if r.Body != nil && r.ContentLength != 0 {
++				captureBody, captureBodyTruncated = readCaptureRequestBody(r)
++			}
++		}
++		if a.Logger != nil {
++			a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, r.URL.Path, tokenSource, trace.id)
++		}
+ 		next.ServeHTTP(sc, r)
+ 		ms := time.Since(start).Milliseconds()
+-		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, r.URL.Path, sc.status, ms, tokenSource, trace.id)
+-		switch {
+-		case sc.status >= 500:
+-			a.Logger.Errorf("%s", msg)
+-		case sc.status >= 400:
+-			a.Logger.Warnf("%s", msg)
+-		default:
+-			a.Logger.Debugf("%s", msg)
++		if a.Logger != nil {
++			msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, r.URL.Path, sc.status, ms, tokenSource, trace.id)
++			switch {
++			case sc.status >= 500:
++				a.Logger.Errorf("%s", msg)
++			case sc.status >= 400:
++				a.Logger.Warnf("%s", msg)
++			default:
++				a.Logger.Debugf("%s", msg)
++			}
++		}
++		if captureOn {
++			entry := trafficCaptureEntry{
++				Type:                "inbound",
++				Trace:               trace.id,
++				Method:              r.Method,
++				Path:                r.URL.Path,
++				Query:               captureQueryValues(r.URL.Query()),
++				Headers:             captureHeadersVerbatim(r.Header),
++				Status:              sc.status,
++				DurationMs:          ms,
++				ResponseContentType: sc.Header().Get("Content-Type"),
++				ResponseBytes:       sc.bytesWritten,
++			}
++			if captureBody != nil {
++				entry.Body = captureBodyValue(captureBody, r.Header.Get("Content-Type"))
++				entry.BodyBytes = int64(len(captureBody))
++				entry.BodyTruncated = captureBodyTruncated
++			}
++			if sc.captureDecided && sc.captureBody && sc.bytesWritten > 0 {
++				entry.ResponseBody = captureBodyValue(sc.captureBuf.Bytes(), sc.Header().Get("Content-Type"))
++				entry.ResponseBodyBytes = sc.bytesWritten
++				entry.ResponseBodyTruncated = sc.captureTruncated
++			} else if sc.bytesWritten > 0 {
++				// Real media payload: metadata only (above), never content.
++				entry.ResponseBodyOmitted = "media"
++			}
++			if a.ConfigStore != nil {
++				entry.ClientIP = clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
++			}
++			if a.Auth != nil {
++				if info := a.Auth.ValidateToken(extractToken(r)); info != nil {
++					entry.Actor = info.Username
++				}
++			}
++			a.TrafficCapture.RecordInbound(entry)
+ 		}
+ 	})
+ }
+@@ -129,6 +225,10 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+ // one is logged with the acting account. Request bodies and query strings are never
+ // logged: they carry passwords and API keys.
+ func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r *http.Request) {
++	if a.Logger == nil {
++		next.ServeHTTP(w, r)
++		return
++	}
+ 	sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
+ 	start := time.Now()
+ 	// Resolve the acting account before the handler: logout, password change and
+diff --git a/internal/backend/outbound_trace.go b/internal/backend/outbound_trace.go
+index e11e42e..28169f3 100644
+--- a/internal/backend/outbound_trace.go
++++ b/internal/backend/outbound_trace.go
+@@ -73,17 +73,22 @@ type outboundDiagnosticTransport struct {
+ 	client  *UpstreamClient
+ 	purpose string
+ 	trace   *outboundTrace
++	// capture is the App-owned traffic capture store (nil on standalone
++	// clients). When it is recording, this transport also snapshots each hop
++	// for the capture file; the diagnostic log line below is unchanged.
++	capture *TrafficCapture
+ }
+ 
+ func (c *UpstreamClient) diagnosticTransport(ctx context.Context, purpose string) http.RoundTripper {
+-	if c.logger == nil {
++	capture := getActiveTrafficCapture()
++	if c.logger == nil && !capture.Enabled() {
+ 		return c.transport
+ 	}
+ 	trace, _ := ctx.Value(outboundTraceKey{}).(*outboundTrace)
+ 	if trace == nil {
+ 		trace = newOutboundTrace()
+ 	}
+-	return &outboundDiagnosticTransport{base: c.transport, client: c, purpose: purpose, trace: trace}
++	return &outboundDiagnosticTransport{base: c.transport, client: c, purpose: purpose, trace: trace, capture: capture}
+ }
+ 
+ func diagnosticOrigin(target *url.URL) string {
+@@ -141,13 +146,25 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
+ 	if base == nil {
+ 		base = http.DefaultTransport
+ 	}
++	// Traffic capture snapshot, taken before the hop is sent so the body can
++	// be read through GetBody without consuming the request copy. Every
++	// route is captured verbatim, login requests included (the file is
++	// administrator-only; see traffic_capture.go).
++	route := diagnosticRoute(r.URL.Path)
++	captureOn := d.capture.Enabled()
++	var captureBody []byte
++	var captureBodyTruncated bool
++	if captureOn && r.Body != nil && r.ContentLength != 0 {
++		captureBody, captureBodyTruncated = captureOutboundBody(r)
++	}
+ 	response, err := base.RoundTrip(r)
+-	status, redirect := 0, "none"
++	status, redirect, redirectLocation := 0, "none", ""
+ 	if response != nil {
+ 		status = response.StatusCode
+ 		if isRedirectStatus(status) {
+ 			if location, parseErr := response.Location(); parseErr == nil {
+ 				redirect = string(d.client.classifyOutboundTarget(location)) + ":" + diagnosticOrigin(location)
++				redirectLocation = location.EscapedPath()
+ 			} else {
+ 				redirect = "invalid-location"
+ 			}
+@@ -177,17 +194,74 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
+ 		source = diagnosticIdentitySource(req.Playback.Identity.Source)
+ 	}
+ 	message := fmt.Sprintf("outbound trace=%s hop=%d server=%s attempt=%s purpose=%s route=%s target=%s origin=%s method=%s status=%d duration_ms=%d header_auth=%t query_auth=%s identity_source=%s ua=%t client_identity=%t device_identity=%t redirect=%s error=%s",
+-		d.trace.id, hop, d.client.ID, attempt, d.purpose, diagnosticRoute(r.URL.Path),
++		d.trace.id, hop, d.client.ID, attempt, d.purpose, route,
+ 		d.client.classifyOutboundTarget(r.URL), diagnosticOrigin(r.URL), r.Method,
+ 		status, time.Since(started).Milliseconds(), headerAuth != "", queryClass, source,
+ 		r.Header.Get("User-Agent") != "", r.Header.Get("X-Emby-Client") != "", r.Header.Get("X-Emby-Device-Id") != "", redirect, diagnosticError(err))
+-	switch {
+-	case err != nil && !errors.Is(err, context.Canceled), status >= 400:
+-		d.client.logger.Warnf("%s", message)
+-	case isRedirectStatus(status):
+-		d.client.logger.Infof("%s", message)
+-	default:
+-		d.client.logger.Debugf("%s", message)
++	if captureOn {
++		entry := trafficCaptureEntry{
++			Type:             "outbound",
++			Trace:            d.trace.id,
++			ServerID:         d.client.ID,
++			ServerName:       d.client.Name,
++			Purpose:          d.purpose,
++			Method:           r.Method,
++			Scheme:           r.URL.Scheme,
++			Host:             r.URL.Host,
++			Path:             r.URL.EscapedPath(),
++			Query:            captureQueryValues(r.URL.Query()),
++			Headers:          captureHeadersVerbatim(r.Header),
++			Route:            route,
++			Status:           status,
++			DurationMs:       time.Since(started).Milliseconds(),
++			Redirect:         redirect,
++			RedirectLocation: redirectLocation,
++			Error:            diagnosticError(err),
++		}
++		if captureBody != nil {
++			entry.Body = captureBodyValue(captureBody, r.Header.Get("Content-Type"))
++			entry.BodyBytes = int64(len(captureBody))
++			entry.BodyTruncated = captureBodyTruncated
++		}
++		responseContentType := ""
++		if response != nil {
++			responseContentType = response.Header.Get("Content-Type")
++			entry.ResponseContentType = responseContentType
++			if response.ContentLength >= 0 {
++				entry.ResponseContentLength = response.ContentLength
++			}
++		}
++		capturable := response != nil && err == nil && response.Body != nil &&
++			response.Body != http.NoBody && r.Method != http.MethodHead &&
++			capturableResponseBody(responseContentType, r.URL.Path)
++		if capturable {
++			// Text/JSON payload: tee it into the record as the caller reads
++			// it; the entry is written when the body finishes. The wrapped
++			// stream stays byte-transparent for the real caller.
++			response.Body = newTrafficCaptureResponseBody(response.Body, func(raw []byte, truncated bool, total int64) {
++				entry.ResponseBody = captureBodyValue(raw, responseContentType)
++				entry.ResponseBodyBytes = total
++				entry.ResponseBodyTruncated = truncated
++				d.capture.RecordOutbound(entry)
++			})
++		} else {
++			if response != nil && response.Body != nil && response.Body != http.NoBody &&
++				r.Method != http.MethodHead && response.ContentLength != 0 {
++				// Real media payload: metadata only, never content.
++				entry.ResponseBodyOmitted = "media"
++			}
++			d.capture.RecordOutbound(entry)
++		}
++	}
++	if d.client.logger != nil {
++		switch {
++		case err != nil && !errors.Is(err, context.Canceled), status >= 400:
++			d.client.logger.Warnf("%s", message)
++		case isRedirectStatus(status):
++			d.client.logger.Infof("%s", message)
++		default:
++			d.client.logger.Debugf("%s", message)
++		}
+ 	}
+ 	return response, err
+ }
+diff --git a/internal/backend/routes.go b/internal/backend/routes.go
+index 8624220..3e4c51c 100644
+--- a/internal/backend/routes.go
++++ b/internal/backend/routes.go
+@@ -64,6 +64,11 @@ func (a *App) Handler() http.Handler {
+ 	mux.HandleFunc("GET /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogs)))
+ 	mux.HandleFunc("GET /admin/api/logs/download", a.withContext(a.requireAdmin(a.handleAdminLogsDownload)))
+ 	mux.HandleFunc("DELETE /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogsClear)))
++	mux.HandleFunc("GET /admin/api/capture", a.withContext(a.requireAdmin(a.handleAdminTrafficCaptureStatus)))
++	mux.HandleFunc("GET /admin/api/capture/sessions", a.withContext(a.requireAdmin(a.handleAdminTrafficCaptureSessions)))
++	mux.HandleFunc("POST /admin/api/capture/start", a.withContext(a.requireAdmin(a.handleAdminTrafficCaptureStart)))
++	mux.HandleFunc("POST /admin/api/capture/stop", a.withContext(a.requireAdmin(a.handleAdminTrafficCaptureStop)))
++	mux.HandleFunc("GET /admin/api/capture/download", a.withContext(a.requireAdmin(a.handleAdminTrafficCaptureDownload)))
+ 	mux.HandleFunc("GET /admin/api/users", a.withContext(a.requireAdmin(a.handleAdminUsersList)))
+ 	mux.HandleFunc("POST /admin/api/users", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUsersCreate))))
+ 	mux.HandleFunc("PUT /admin/api/users/{id}", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUsersUpdate))))
+diff --git a/internal/backend/server.go b/internal/backend/server.go
+index 6a0a018..ef5237e 100644
+--- a/internal/backend/server.go
++++ b/internal/backend/server.go
+@@ -31,6 +31,12 @@ type App struct {
+ 	// nil when the shared SQLite database or the schema is unavailable; every
+ 	// call site stays nil-safe and never turns that into "disabled".
+ 	UpstreamActivity *UpstreamActivityStore
++	// TrafficCapture is the opt-in full-traffic recording store
++	// (traffic_capture.go). It always exists on a constructed App but stays
++	// disabled until an administrator starts a session (or
++	// EIO_TRAFFIC_CAPTURE auto-starts one at boot); nil only on minimal
++	// test Apps, where every call site is nil-safe.
++	TrafficCapture *TrafficCapture
+ 	// ThemeStore owns the /web theme catalog, the anonymous site default and
+ 	// per-user appearance preferences. It is nil when the shared SQLite handle
+ 	// or the resource root is unusable; handlers stay nil-safe, /web falls back
+@@ -148,6 +154,7 @@ func NewApp() (*App, error) {
+ 	cfg := configStore.Snapshot()
+ 	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
+ 	logTimeoutNotice(logger, cfg.Timeouts)
++	trafficCapture := NewTrafficCapture(cfg.DataDir)
+ 	profile := profileFor(cfg.Server.ResourceProfile)
+ 	if cfg.Server.ResourceProfile == lowProfile {
+ 		applyLowRuntime(logger)
+@@ -171,6 +178,7 @@ func NewApp() (*App, error) {
+ 		return nil, err
+ 	}
+ 	upstream := NewUpstreamPool(cfg, logger)
++	setActiveTrafficCapture(trafficCapture)
+ 	upstream.LoginAll()
+ 
+ 	var userStore *UserStore
+@@ -264,6 +272,7 @@ func NewApp() (*App, error) {
+ 		WatchStore:           watchStore,
+ 		HiddenLibraries:      hiddenLibraries,
+ 		UpstreamActivity:     upstreamActivity,
++		TrafficCapture:       trafficCapture,
+ 		ThemeStore:           themeStore,
+ 		ClientPreferences:    clientPreferences,
+ 		LocalMediaLists:      localMediaLists,
+@@ -306,6 +315,16 @@ func NewApp() (*App, error) {
+ 	// failure is logged inside and never blocks startup or playback.
+ 	app.ensureUpstreamActivityScopes()
+ 	app.recoverUpstreamDeletions()
++	// EIO_TRAFFIC_CAPTURE=1 auto-starts a capture session at boot for
++	// deployments that cannot call the admin API before playing. A failure is
++	// logged and never blocks startup.
++	if envTrafficCaptureEnabled() {
++		if status, err := trafficCapture.Start(); err != nil {
++			logger.Warnf("traffic capture auto-start failed: %v", err)
++		} else {
++			logger.Infof("Traffic capture started: session=%s file=%s (EIO_TRAFFIC_CAPTURE)", status.SessionID, status.File)
++		}
++	}
+ 	// Converge local list member references that outlived their ID mappings (a
+ 	// crash between a permanent upstream removal and its cleanup). A temporary
+ 	// offline server keeps its mappings and is never pruned.
+@@ -398,6 +417,11 @@ func (a *App) closeAll() error {
+ 			closeErr = err
+ 		}
+ 	}
++	// A running capture ends with its framing line instead of a torn file;
++	// the failure mode of an already-stopped store is a no-op error.
++	if a.TrafficCapture != nil {
++		_, _ = a.TrafficCapture.Stop()
++	}
+ 	return closeErr
+ }
+ 
+diff --git a/internal/backend/traffic_capture.go b/internal/backend/traffic_capture.go
+new file mode 100644
+index 0000000..6d4f96e
+--- /dev/null
++++ b/internal/backend/traffic_capture.go
+@@ -0,0 +1,605 @@
++package backend
++
++import (
++	"bytes"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unicode/utf8"
++)
++
++// Opt-in traffic capture for keepalive research.
++//
++// The default log deliberately never records header values, request bodies or
++// full URLs (see outbound_trace.go): that posture is permanent and this feature
++// does not weaken it. When an administrator explicitly starts a capture
++// session, every non-admin client request and every outbound hop is appended
++// as one JSON line to data/captures/<YYYY-MM-DD>/capture-<session>.jsonl so a
++// real client's playback sequence can be replayed later when the automatic
++// keepalive player is built. Records are verbatim, including credential
++// values (login passwords, tokens, api_key, Authorization headers): this
++// project is self-hosted, the file is PrivateFileMode and administrator-only
++// like the captured identity headers, and only the operator ever reads it,
++// so fidelity wins over redaction. Sessions should still be short and the
++// file deleted after use.
++//
++// The single exception is real media payload data: response bodies served as
++// video, audio, images or HLS segments are recorded as metadata only
++// (status, content type, lengths, bytes transferred, duration), never as
++// content. Every other body — requests and JSON/text responses alike — is
++// stored as sent/received, up to a generous size cap.
++//
++// Capture is fail-closed and best-effort: a write error disables the session
++// instead of breaking or delaying the request it was recording, and every
++// call site checks Enabled() on a nil-safe zero-cost atomic so the disabled
++// path (the permanent default) never reads a body or wraps a writer.
++
++const (
++	// trafficCaptureMaxBodyBytes bounds one stored request or response body.
++	// Real playback bodies are a few KiB; the cap matches the inbound 2 MiB
++	// body limit so nothing realistic is truncated, while a pathological
++	// payload still cannot bloat the capture file without bound.
++	trafficCaptureMaxBodyBytes = 2 << 20
++	// trafficCaptureEnvVar auto-starts a session at boot when set to a truthy
++	// value, for deployments where reaching the admin API first is awkward.
++	trafficCaptureEnvVar = "EIO_TRAFFIC_CAPTURE"
++)
++
++var (
++	ErrTrafficCaptureRunning    = errors.New("traffic capture already running")
++	ErrTrafficCaptureNotRunning = errors.New("traffic capture not running")
++)
++
++// trafficCaptureEntry is one JSONL record. Inbound entries describe the client
++// request EIO received plus the response it produced; outbound entries
++// describe one hop EIO sent upstream. Fields that do not apply to a direction
++// stay empty and are omitted.
++type trafficCaptureEntry struct {
++	Type                  string              `json:"type"`
++	Seq                   uint64              `json:"seq"`
++	TS                    string              `json:"ts"`
++	Trace                 string              `json:"trace,omitempty"`
++	Method                string              `json:"method,omitempty"`
++	Path                  string              `json:"path,omitempty"`
++	Query                 map[string][]string `json:"query,omitempty"`
++	Headers               map[string][]string `json:"headers,omitempty"`
++	Body                  any                 `json:"body,omitempty"`
++	BodyBytes             int64               `json:"bodyBytes,omitempty"`
++	BodyTruncated         bool                `json:"bodyTruncated,omitempty"`
++	ClientIP              string              `json:"clientIp,omitempty"`
++	Actor                 string              `json:"actor,omitempty"`
++	Status                int                 `json:"status,omitempty"`
++	DurationMs            int64               `json:"durationMs,omitempty"`
++	ResponseContentType   string              `json:"responseContentType,omitempty"`
++	ResponseContentLength int64               `json:"responseContentLength,omitempty"`
++	ResponseBytes         int64               `json:"responseBytes,omitempty"`
++	ResponseBody          any                 `json:"responseBody,omitempty"`
++	ResponseBodyBytes     int64               `json:"responseBodyBytes,omitempty"`
++	ResponseBodyTruncated bool                `json:"responseBodyTruncated,omitempty"`
++	// ResponseBodyOmitted is "media" when the response body was real media
++	// payload data (video/audio/image/HLS segment): only the metadata above
++	// is recorded for it, never the content.
++	ResponseBodyOmitted string `json:"responseBodyOmitted,omitempty"`
++	// Outbound only.
++	ServerID         string `json:"serverId,omitempty"`
++	ServerName       string `json:"serverName,omitempty"`
++	Purpose          string `json:"purpose,omitempty"`
++	Scheme           string `json:"scheme,omitempty"`
++	Host             string `json:"host,omitempty"`
++	Route            string `json:"route,omitempty"`
++	Redirect         string `json:"redirect,omitempty"`
++	RedirectLocation string `json:"redirectLocation,omitempty"`
++	Error            string `json:"error,omitempty"`
++	// Session framing.
++	Session string `json:"session,omitempty"`
++	Records uint64 `json:"records,omitempty"`
++}
++
++// TrafficCaptureStatus is the admin-facing state of the capture feature. File
++// is relative to the captures directory and is the value the download
++// endpoint expects.
++type TrafficCaptureStatus struct {
++	Enabled   bool   `json:"enabled"`
++	SessionID string `json:"sessionId,omitempty"`
++	StartedAt string `json:"startedAt,omitempty"`
++	File      string `json:"file,omitempty"`
++	Records   uint64 `json:"records"`
++}
++
++// TrafficCaptureFileInfo describes one finished or running capture file.
++type TrafficCaptureFileInfo struct {
++	Date       string `json:"date"`
++	File       string `json:"file"`
++	Size       int64  `json:"size"`
++	ModifiedAt string `json:"modifiedAt"`
++}
++
++// TrafficCapture owns at most one capture session file at a time. It is safe
++// for concurrent use; the nil receiver is safe for every read method so call
++// sites on a minimal App need no extra guard.
++type TrafficCapture struct {
++	mu        sync.Mutex
++	baseDir   string
++	enabled   atomic.Bool
++	file      *os.File
++	relPath   string
++	sessionID string
++	startedAt time.Time
++	seq       uint64
++	records   uint64
++	now       func() time.Time
++}
++
++func NewTrafficCapture(dataDir string) *TrafficCapture {
++	if dataDir == "" {
++		dataDir = defaultDataDir()
++	}
++	return &TrafficCapture{
++		baseDir: filepath.Join(dataDir, "captures"),
++		now:     time.Now,
++	}
++}
++
++// activeTrafficCapture mirrors activeIdentityService: UpstreamClient is
++// detached from App, so outbound capture reaches the store through this
++// process-wide pointer instead of a per-client field every pool rebuild
++// would have to stamp. NewApp publishes its store here once.
++var activeTrafficCapture atomic.Pointer[TrafficCapture]
++
++func setActiveTrafficCapture(capture *TrafficCapture) {
++	activeTrafficCapture.Store(capture)
++}
++
++func getActiveTrafficCapture() *TrafficCapture {
++	return activeTrafficCapture.Load()
++}
++
++// Enabled reports whether a session is recording. Nil captures are disabled.
++func (c *TrafficCapture) Enabled() bool {
++	return c != nil && c.enabled.Load()
++}
++
++func (c *TrafficCapture) currentTime() time.Time {
++	if c != nil && c.now != nil {
++		return c.now()
++	}
++	return time.Now()
++}
++
++func trafficCaptureTimestamp(at time.Time) string {
++	return at.UTC().Format(time.RFC3339Nano)
++}
++
++// Start opens a new dated session file and records its framing line. A second
++// Start while a session runs is a conflict, never a silent second file.
++func (c *TrafficCapture) Start() (TrafficCaptureStatus, error) {
++	if c == nil {
++		return TrafficCaptureStatus{}, ErrTrafficCaptureNotRunning
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.enabled.Load() {
++		return c.statusLocked(), ErrTrafficCaptureRunning
++	}
++	started := c.currentTime()
++	dateDir := started.Format("2006-01-02")
++	dir := filepath.Join(c.baseDir, dateDir)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return TrafficCaptureStatus{}, err
++	}
++	var file *os.File
++	var sessionID, relPath string
++	var lastErr error
++	for attempt := 0; attempt < 8 && file == nil; attempt++ {
++		var random [3]byte
++		if _, err := rand.Read(random[:]); err != nil {
++			return TrafficCaptureStatus{}, err
++		}
++		sessionID = started.Format("20060102T150405") + "-" + hex.EncodeToString(random[:])
++		name := "capture-" + sessionID + ".jsonl"
++		relPath = filepath.Join(dateDir, name)
++		file, lastErr = os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, PrivateFileMode())
++	}
++	if file == nil {
++		if lastErr == nil {
++			lastErr = errors.New("traffic capture: could not allocate a session file")
++		}
++		return TrafficCaptureStatus{}, lastErr
++	}
++	_ = file.Chmod(PrivateFileMode())
++	c.file = file
++	c.relPath = relPath
++	c.sessionID = sessionID
++	c.startedAt = started
++	c.seq = 0
++	c.records = 0
++	c.enabled.Store(true)
++	c.writeLocked(trafficCaptureEntry{Type: "session_start", Session: sessionID})
++	return c.statusLocked(), nil
++}
++
++// Stop closes the running session after its framing line. Stopped sessions
++// stay on disk (grouped by calendar date) until an administrator removes them.
++func (c *TrafficCapture) Stop() (TrafficCaptureStatus, error) {
++	if c == nil {
++		return TrafficCaptureStatus{}, ErrTrafficCaptureNotRunning
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if !c.enabled.Load() {
++		return c.statusLocked(), ErrTrafficCaptureNotRunning
++	}
++	// The framing line itself is counted, so the returned status matches the
++	// number of lines in the finished file.
++	c.writeLocked(trafficCaptureEntry{Type: "session_end", Session: c.sessionID, Records: c.records + 1})
++	c.closeLocked()
++	return c.statusLocked(), nil
++}
++
++// Status snapshots the current (or last) session without changing it.
++func (c *TrafficCapture) Status() TrafficCaptureStatus {
++	if c == nil {
++		return TrafficCaptureStatus{}
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.statusLocked()
++}
++
++func (c *TrafficCapture) statusLocked() TrafficCaptureStatus {
++	if c.sessionID == "" {
++		return TrafficCaptureStatus{Enabled: c.enabled.Load()}
++	}
++	return TrafficCaptureStatus{
++		Enabled:   c.enabled.Load(),
++		SessionID: c.sessionID,
++		StartedAt: trafficCaptureTimestamp(c.startedAt),
++		File:      c.relPath,
++		Records:   c.records,
++	}
++}
++
++func (c *TrafficCapture) closeLocked() {
++	if c.file != nil {
++		_ = c.file.Close()
++		c.file = nil
++	}
++	c.enabled.Store(false)
++}
++
++// RecordInbound appends one client→EIO record. Capture must never fail the
++// request it describes, so every error is swallowed after disabling the
++// session (a broken disk must not spam the hot path either).
++func (c *TrafficCapture) RecordInbound(entry trafficCaptureEntry) {
++	c.record(entry)
++}
++
++// RecordOutbound appends one EIO→upstream hop record.
++func (c *TrafficCapture) RecordOutbound(entry trafficCaptureEntry) {
++	c.record(entry)
++}
++
++func (c *TrafficCapture) record(entry trafficCaptureEntry) {
++	if !c.Enabled() {
++		return
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if !c.enabled.Load() || c.file == nil {
++		return
++	}
++	c.writeLocked(entry)
++}
++
++// writeLocked assigns the session sequence/timestamp and appends one JSON
++// line. On failure the session is disabled and its file closed: capture is
++// diagnostics, never a reason to break playback.
++func (c *TrafficCapture) writeLocked(entry trafficCaptureEntry) {
++	if c.file == nil {
++		return
++	}
++	c.seq++
++	entry.Seq = c.seq
++	if entry.TS == "" {
++		entry.TS = trafficCaptureTimestamp(c.currentTime())
++	}
++	encoded, err := json.Marshal(entry)
++	if err == nil {
++		_, err = c.file.Write(append(encoded, '\n'))
++	}
++	if err != nil {
++		c.closeLocked()
++		return
++	}
++	c.records++
++}
++
++// List returns every capture file newest-first across the dated directories.
++func (c *TrafficCapture) List() []TrafficCaptureFileInfo {
++	if c == nil {
++		return nil
++	}
++	dateDirs, err := os.ReadDir(c.baseDir)
++	if err != nil {
++		return nil
++	}
++	var out []TrafficCaptureFileInfo
++	for _, dateDir := range dateDirs {
++		if !dateDir.IsDir() {
++			continue
++		}
++		entries, err := os.ReadDir(filepath.Join(c.baseDir, dateDir.Name()))
++		if err != nil {
++			continue
++		}
++		for _, entry := range entries {
++			name := entry.Name()
++			if entry.IsDir() || !strings.HasPrefix(name, "capture-") || !strings.HasSuffix(name, ".jsonl") {
++				continue
++			}
++			info, err := entry.Info()
++			if err != nil {
++				continue
++			}
++			out = append(out, TrafficCaptureFileInfo{
++				Date:       dateDir.Name(),
++				File:       filepath.Join(dateDir.Name(), name),
++				Size:       info.Size(),
++				ModifiedAt: trafficCaptureTimestamp(info.ModTime()),
++			})
++		}
++	}
++	sort.Slice(out, func(i, j int) bool {
++		if out[i].ModifiedAt != out[j].ModifiedAt {
++			return out[i].ModifiedAt > out[j].ModifiedAt
++		}
++		return out[i].File > out[j].File
++	})
++	return out
++}
++
++// Resolve maps an administrator-supplied relative file name to a path inside
++// the captures tree. Anything escaping the tree, pointing at a directory, or
++// missing is rejected so the download endpoint can never become a file read
++// primitive.
++func (c *TrafficCapture) Resolve(rel string) (string, error) {
++	if c == nil {
++		return "", ErrTrafficCaptureNotRunning
++	}
++	rel = filepath.Clean(strings.TrimSpace(rel))
++	if rel == "." || rel == "" || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
++		return "", fmt.Errorf("traffic capture: invalid file %q", rel)
++	}
++	if !strings.HasSuffix(rel, ".jsonl") {
++		return "", fmt.Errorf("traffic capture: invalid file %q", rel)
++	}
++	abs := filepath.Join(c.baseDir, rel)
++	relative, err := filepath.Rel(c.baseDir, abs)
++	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
++		return "", fmt.Errorf("traffic capture: invalid file %q", rel)
++	}
++	info, err := os.Stat(abs)
++	if err != nil {
++		return "", err
++	}
++	if info.IsDir() {
++		return "", fmt.Errorf("traffic capture: %q is a directory", rel)
++	}
++	return abs, nil
++}
++
++// envTrafficCaptureEnabled parses EIO_TRAFFIC_CAPTURE at boot.
++func envTrafficCaptureEnabled() bool {
++	switch strings.ToLower(strings.TrimSpace(os.Getenv(trafficCaptureEnvVar))) {
++	case "1", "true", "yes", "on":
++		return true
++	}
++	return false
++}
++
++// captureQueryValues copies every query parameter verbatim, credentials
++// included: the capture file is administrator-only and exists precisely so
++// the operator can see (and later replay) exactly what was sent.
++func captureQueryValues(values url.Values) map[string][]string {
++	if len(values) == 0 {
++		return nil
++	}
++	out := make(map[string][]string, len(values))
++	for key, rawValues := range values {
++		out[key] = append([]string(nil), rawValues...)
++	}
++	return out
++}
++
++// captureHeadersVerbatim copies every header with all of its values,
++// verbatim — credential carriers (Authorization, X-Emby-Token, Cookie, ...)
++// included. Nothing is filtered: the headers a keepalive player must
++// reproduce are exactly the ones a redaction-minded log would hide.
++func captureHeadersVerbatim(headers http.Header) map[string][]string {
++	if len(headers) == 0 {
++		return nil
++	}
++	out := make(map[string][]string, len(headers))
++	for key, values := range headers {
++		out[key] = append([]string(nil), values...)
++	}
++	return out
++}
++
++// capturableResponseBody reports whether a response body may be stored.
++// Real media payload data (video, audio, images, HLS segments and other
++// binary streams) is never stored — only its metadata is. JSON, XML and
++// text bodies (including HLS playlists, which are text and carry the
++// segment URLs relevant to debugging) are stored verbatim. An absent or
++// unrecognised content type is treated as not capturable, except for the
++// .m3u8 playlist suffix, whose payload is always text.
++func capturableResponseBody(contentType, urlPath string) bool {
++	if strings.HasSuffix(strings.ToLower(urlPath), ".m3u8") {
++		return true
++	}
++	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
++	switch {
++	case mediaType == "":
++		return false
++	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
++		return true
++	case strings.HasPrefix(mediaType, "text/"):
++		return true
++	case mediaType == "application/xml" || strings.HasSuffix(mediaType, "+xml"):
++		return true
++	case mediaType == "application/vnd.apple.mpegurl" || mediaType == "application/x-mpegurl":
++		return true
++	default:
++		return false
++	}
++}
++
++// trafficCaptureResponseBody tees an outbound response body into a bounded
++// buffer while the caller reads it, then reports the captured prefix exactly
++// once — on EOF or Close, whichever comes first. The wrapped stream is
++// byte-transparent; only the capture copy is capped.
++type trafficCaptureResponseBody struct {
++	rc        io.ReadCloser
++	buf       bytes.Buffer
++	truncated bool
++	total     int64
++	done      func(raw []byte, truncated bool, total int64)
++	once      sync.Once
++}
++
++func newTrafficCaptureResponseBody(rc io.ReadCloser, done func(raw []byte, truncated bool, total int64)) *trafficCaptureResponseBody {
++	return &trafficCaptureResponseBody{rc: rc, done: done}
++}
++
++func (b *trafficCaptureResponseBody) Read(p []byte) (int, error) {
++	n, err := b.rc.Read(p)
++	if n > 0 {
++		b.total += int64(n)
++		remaining := trafficCaptureMaxBodyBytes - b.buf.Len()
++		if remaining >= n {
++			b.buf.Write(p[:n])
++		} else {
++			if remaining > 0 {
++				b.buf.Write(p[:remaining])
++			}
++			b.truncated = true
++		}
++	}
++	if err != nil {
++		b.finish()
++	}
++	return n, err
++}
++
++func (b *trafficCaptureResponseBody) Close() error {
++	b.finish()
++	return b.rc.Close()
++}
++
++func (b *trafficCaptureResponseBody) finish() {
++	b.once.Do(func() {
++		if b.done != nil {
++			raw := append([]byte(nil), b.buf.Bytes()...)
++			b.done(raw, b.truncated, b.total)
++		}
++	})
++}
++
++// captureBodyValue renders a stored body verbatim: parsed JSON when the body
++// is JSON (returned exactly as decoded, credentials included), a field map
++// for form bodies, the raw text for other textual bodies, and a size marker
++// for binary data that is not text (media response bodies never reach this
++// function; they are metadata-only by classification).
++
++func captureBodyValue(raw []byte, contentType string) any {
++	if len(raw) == 0 {
++		return nil
++	}
++	var decoded any
++	if err := json.Unmarshal(raw, &decoded); err == nil {
++		return decoded
++	}
++	if strings.Contains(contentType, "application/x-www-form-urlencoded") {
++		if values, err := url.ParseQuery(string(raw)); err == nil && len(values) > 0 {
++			return captureQueryValues(values)
++		}
++	}
++	if utf8.Valid(raw) {
++		return string(raw)
++	}
++	return map[string]any{"binary": true, "bytes": len(raw)}
++}
++
++// readCaptureRequestBody reads at most trafficCaptureMaxBodyBytes+1 bytes of
++// an inbound body for the record (reporting truncation past the cap) and
++// always restores a body that yields the complete original stream, so the
++// handler behind the middleware sees byte-identical input.
++func readCaptureRequestBody(r *http.Request) ([]byte, bool) {
++	if r == nil || r.Body == nil {
++		return nil, false
++	}
++	read, err := io.ReadAll(io.LimitReader(r.Body, trafficCaptureMaxBodyBytes+1))
++	if err != nil {
++		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), r.Body))
++		return read, true
++	}
++	if len(read) > trafficCaptureMaxBodyBytes {
++		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), r.Body))
++		return read[:trafficCaptureMaxBodyBytes], true
++	}
++	r.Body = io.NopCloser(bytes.NewReader(read))
++	return read, false
++}
++
++// captureOutboundBody snapshots an outbound request body without consuming
++// the copy the transport will send: GetBody (set for the bytes.Reader bodies
++// doRequest builds) is preferred; otherwise the stream is read up to the cap
++// and restored as a multi-reader.
++func captureOutboundBody(r *http.Request) ([]byte, bool) {
++	if r == nil || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
++		return nil, false
++	}
++	if r.GetBody != nil {
++		copyBody, err := r.GetBody()
++		if err == nil && copyBody != nil {
++			defer copyBody.Close()
++			read, readErr := io.ReadAll(io.LimitReader(copyBody, trafficCaptureMaxBodyBytes+1))
++			if readErr != nil {
++				return read, true
++			}
++			if len(read) > trafficCaptureMaxBodyBytes {
++				return read[:trafficCaptureMaxBodyBytes], true
++			}
++			return read, false
++		}
++	}
++	read, err := io.ReadAll(io.LimitReader(r.Body, trafficCaptureMaxBodyBytes+1))
++	if err != nil {
++		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), r.Body))
++		return read, true
++	}
++	if len(read) > trafficCaptureMaxBodyBytes {
++		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(read), r.Body))
++		return read[:trafficCaptureMaxBodyBytes], true
++	}
++	r.Body = io.NopCloser(bytes.NewReader(read))
++	if len(read) > 0 {
++		snapshot := append([]byte(nil), read...)
++		r.GetBody = func() (io.ReadCloser, error) {
++			return io.NopCloser(bytes.NewReader(snapshot)), nil
++		}
++	}
++	return read, false
++}
+diff --git a/internal/backend/traffic_capture_test.go b/internal/backend/traffic_capture_test.go
+new file mode 100644
+index 0000000..a2aafee
+--- /dev/null
++++ b/internal/backend/traffic_capture_test.go
+@@ -0,0 +1,567 @@
++package backend
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++)
++
++// readCaptureLines decodes a capture file into generic maps for assertions.
++func readCaptureLines(t *testing.T, path string) []map[string]any {
++	t.Helper()
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var lines []map[string]any
++	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
++		if line == "" {
++			continue
++		}
++		var entry map[string]any
++		if err := json.Unmarshal([]byte(line), &entry); err != nil {
++			t.Fatalf("capture line is not JSON: %v (%s)", err, line)
++		}
++		lines = append(lines, entry)
++	}
++	return lines
++}
++
++func findCaptureEntry(lines []map[string]any, typ, path string) map[string]any {
++	for _, line := range lines {
++		if line["type"] == typ && line["path"] == path {
++			return line
++		}
++	}
++	return nil
++}
++
++// useActiveCapture publishes capture as the process-wide outbound store for
++// one test and clears it afterwards so other tests see no capture.
++func useActiveCapture(t *testing.T, capture *TrafficCapture) {
++	t.Helper()
++	setActiveTrafficCapture(capture)
++	t.Cleanup(func() { setActiveTrafficCapture(nil) })
++}
++
++func TestTrafficCaptureLifecycleAndCalenderFiles(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	fixed := time.Date(2026, 12, 12, 10, 30, 0, 0, time.UTC)
++	capture.now = func() time.Time { return fixed }
++
++	if capture.Enabled() {
++		t.Fatal("capture must start disabled")
++	}
++	if _, err := capture.Stop(); err != ErrTrafficCaptureNotRunning {
++		t.Fatalf("stop while stopped: %v", err)
++	}
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !status.Enabled || status.SessionID == "" || status.File == "" {
++		t.Fatalf("unexpected start status: %+v", status)
++	}
++	if _, err := capture.Start(); err != ErrTrafficCaptureRunning {
++		t.Fatalf("second start: %v", err)
++	}
++	if !capture.Enabled() {
++		t.Fatal("capture must be enabled after start")
++	}
++	capture.RecordInbound(trafficCaptureEntry{Type: "inbound", Method: "GET", Path: "/Videos/x/stream.mkv"})
++	stopped, err := capture.Stop()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if stopped.Enabled || stopped.Records != 3 {
++		t.Fatalf("unexpected stopped status (session_start + 1 record + session_end): %+v", stopped)
++	}
++	if capture.Enabled() {
++		t.Fatal("capture must be disabled after stop")
++	}
++
++	sessions := capture.List()
++	if len(sessions) != 1 || sessions[0].File != status.File {
++		t.Fatalf("list must contain the session file: %+v", sessions)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if runtime.GOOS != "windows" {
++		info, err := os.Stat(abs)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if info.Mode().Perm()&0o077 != 0 {
++			t.Fatalf("capture file must be private, got %v", info.Mode().Perm())
++		}
++	}
++	lines := readCaptureLines(t, abs)
++	if len(lines) != 3 || lines[0]["type"] != "session_start" || lines[1]["type"] != "inbound" || lines[2]["type"] != "session_end" {
++		t.Fatalf("unexpected capture framing: %v", lines)
++	}
++
++	for _, bad := range []string{"", ".", "..", "../capture-x.jsonl", "/etc/passwd", "2026-01-01/notes.txt", "2026-01-01/missing.jsonl"} {
++		if _, err := capture.Resolve(bad); err == nil {
++			t.Errorf("Resolve(%q) must fail", bad)
++		}
++	}
++	if _, err := capture.Resolve(filepath.Join("2026-01-01", "..", "..", "deep.jsonl")); err == nil {
++		t.Error("Resolve must reject traversal that lands outside the tree after Clean")
++	}
++}
++
++func TestTrafficCaptureVerbatimValues(t *testing.T) {
++	// Bodies are stored exactly as decoded, credentials included: the file
++	// is administrator-only and fidelity is the point of the feature.
++	value := captureBodyValue([]byte(`{"ItemId":"abc","Pw":"sekrit","Nested":{"Password":"hunter2","PositionTicks":42},"DirectStreamUrl":"https://up.test/Videos/x?api_key=sekrit2&static=true"}`), "application/json")
++	encoded, _ := json.Marshal(value)
++	joined := string(encoded)
++	for _, required := range []string{"abc", "sekrit", "hunter2", "sekrit2", "static=true", "42"} {
++		if !strings.Contains(joined, required) {
++			t.Errorf("verbatim body lost %q: %s", required, joined)
++		}
++	}
++
++	query := captureQueryValues(map[string][]string{
++		"MediaSourceId":        {"ms1"},
++		"api_key":              {"sekrit"},
++		"X-MediaBrowser-Token": {"legacy"},
++		"PlaySessionId":        {"ps1"},
++	})
++	if query["api_key"][0] != "sekrit" || query["X-MediaBrowser-Token"][0] != "legacy" {
++		t.Fatalf("query values must be verbatim: %v", query)
++	}
++	if query["MediaSourceId"][0] != "ms1" || query["PlaySessionId"][0] != "ps1" {
++		t.Fatalf("harmless query params must survive: %v", query)
++	}
++
++	for contentType, want := range map[string]bool{
++		"application/json":                true,
++		"application/json; charset=utf-8": true,
++		"text/plain":                      true,
++		"text/vtt; charset=utf-8":         true,
++		"application/vnd.apple.mpegurl":   true,
++		"video/mp4":                       false,
++		"audio/mpeg":                      false,
++		"image/png":                       false,
++		"application/octet-stream":        false,
++		"":                                false,
++	} {
++		if got := capturableResponseBody(contentType, "/Items/x"); got != want {
++			t.Errorf("capturableResponseBody(%q) = %v, want %v", contentType, got, want)
++		}
++	}
++	if !capturableResponseBody("application/octet-stream", "/videos/x/main.m3u8") {
++		t.Error("HLS playlists are text and must be capturable by suffix")
++	}
++	if capturableResponseBody("video/mp2t", "/videos/x/seg.ts") {
++		t.Error("HLS segments are media payload and must never be capturable")
++	}
++}
++
++func TestTrafficCaptureInboundMiddleware(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	logger := NewLogger(LogConfig{DataDir: dataDir, Level: "error", FileLevel: "error"})
++	t.Cleanup(func() { _ = logger.Close() })
++	app := &App{Logger: logger, TrafficCapture: capture}
++
++	var handledBody string
++	handler := app.loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		handledBody = string(raw)
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusCreated)
++		_, _ = w.Write([]byte(`{"ok":true}`))
++	}))
++
++	body := `{"ItemId":"item1","PlaySessionId":"ps1","PositionTicks":123456,"Password":"sekrit"}`
++	req := httptest.NewRequest(http.MethodPost, "/Items/item1/PlaybackInfo?api_key=sekrit&MediaSourceId=ms1&UserId=u1", strings.NewReader(body))
++	req.Header.Set("User-Agent", "FixtureClient/1.0")
++	req.Header.Set("X-Emby-Client", "Fixture")
++	req.Header.Set("X-Emby-Authorization", "MediaBrowser Client=\"Fixture\", Token=\"sekrit\"")
++	req.Header.Set("Range", "bytes=0-1023")
++	rr := httptest.NewRecorder()
++	handler.ServeHTTP(rr, req)
++
++	if rr.Code != http.StatusCreated {
++		t.Fatalf("handler status changed by capture: %d", rr.Code)
++	}
++	if handledBody != body {
++		t.Fatalf("handler must receive the intact body, got %q", handledBody)
++	}
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lines := readCaptureLines(t, abs)
++	entry := findCaptureEntry(lines, "inbound", "/Items/item1/PlaybackInfo")
++	if entry == nil {
++		t.Fatalf("no inbound entry recorded: %v", lines)
++	}
++	if entry["method"] != "POST" || entry["status"] != float64(http.StatusCreated) {
++		t.Fatalf("unexpected inbound entry: %v", entry)
++	}
++	if entry["responseBytes"] != float64(len(`{"ok":true}`)) {
++		t.Fatalf("response bytes not counted: %v", entry["responseBytes"])
++	}
++	headers, _ := entry["headers"].(map[string]any)
++	ua, _ := headers["User-Agent"].([]any)
++	rangeValues, _ := headers["Range"].([]any)
++	authValues, _ := headers["X-Emby-Authorization"].([]any)
++	if len(ua) != 1 || ua[0] != "FixtureClient/1.0" || len(rangeValues) != 1 || rangeValues[0] != "bytes=0-1023" {
++		t.Fatalf("headers must be verbatim: %v", headers)
++	}
++	if len(authValues) != 1 || !strings.Contains(authValues[0].(string), "sekrit") {
++		t.Fatalf("credential header value must be captured verbatim: %v", headers["X-Emby-Authorization"])
++	}
++	query, _ := entry["query"].(map[string]any)
++	apiKey, _ := query["api_key"].([]any)
++	if apiKey == nil || apiKey[0] != "sekrit" {
++		t.Fatalf("query api_key must be verbatim: %v", query)
++	}
++	capturedBody, _ := entry["body"].(map[string]any)
++	if capturedBody["ItemId"] != "item1" || capturedBody["Password"] != "sekrit" {
++		t.Fatalf("body must be verbatim: %v", capturedBody)
++	}
++	responseBody, _ := entry["responseBody"].(map[string]any)
++	if responseBody["ok"] != true {
++		t.Fatalf("JSON response body must be captured: %v", entry["responseBody"])
++	}
++}
++
++func TestTrafficCaptureInboundLoginBodyVerbatim(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	app := &App{TrafficCapture: capture}
++	handler := app.loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		if !strings.Contains(string(raw), "sekrit") {
++			t.Error("login handler must still receive the real body")
++		}
++		w.WriteHeader(http.StatusOK)
++	}))
++	req := httptest.NewRequest(http.MethodPost, "/Users/AuthenticateByName", strings.NewReader(`{"Username":"u","Pw":"sekrit"}`))
++	handler.ServeHTTP(httptest.NewRecorder(), req)
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry := findCaptureEntry(readCaptureLines(t, abs), "inbound", "/Users/AuthenticateByName")
++	if entry == nil {
++		t.Fatalf("no login entry recorded")
++	}
++	capturedBody, _ := entry["body"].(map[string]any)
++	if capturedBody["Username"] != "u" || capturedBody["Pw"] != "sekrit" {
++		t.Fatalf("login body must be captured verbatim: %v", capturedBody)
++	}
++}
++
++func TestTrafficCaptureOutboundTransport(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	var upstreamBody string
++	responseJSON := `{"PlaySessionId":"ps-up"}`
++	base := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
++		raw, _ := io.ReadAll(r.Body)
++		upstreamBody = string(raw)
++		header := make(http.Header)
++		header.Set("Content-Type", "application/json")
++		return &http.Response{
++			StatusCode:    http.StatusOK,
++			Header:        header,
++			ContentLength: int64(len(responseJSON)),
++			Body:          io.NopCloser(strings.NewReader(responseJSON)),
++			Request:       r,
++		}, nil
++	})
++	// No logger: the diagnostic transport must still wrap for capture.
++	client := &UpstreamClient{
++		ID:        "srv1",
++		Name:      "Fixture Upstream",
++		transport: base,
++	}
++	useActiveCapture(t, capture)
++	transport := client.diagnosticTransport(context.Background(), "normal")
++	diag, ok := transport.(*outboundDiagnosticTransport)
++	if !ok {
++		t.Fatalf("capture-enabled client must use the diagnostic transport, got %T", transport)
++	}
++
++	body := `{"UserId":"up-user","MediaSourceId":"ms-up","Pw":"sekrit"}`
++	req, err := http.NewRequest(http.MethodPost, "http://upstream.test/Items/item-up/PlaybackInfo?api_key=sekrit&UserId=up-user", strings.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("User-Agent", "FixtureClient/1.0")
++	req.Header.Set("X-Emby-Token", "sekrit")
++	resp, err := diag.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	respRaw, err := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(respRaw) != responseJSON {
++		t.Fatalf("caller must receive the intact response body, got %q", respRaw)
++	}
++	if upstreamBody != body {
++		t.Fatalf("upstream must receive the intact body, got %q", upstreamBody)
++	}
++
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry := findCaptureEntry(readCaptureLines(t, abs), "outbound", "/Items/item-up/PlaybackInfo")
++	if entry == nil {
++		t.Fatalf("no outbound entry recorded")
++	}
++	if entry["serverId"] != "srv1" || entry["route"] != "playback-info" || entry["status"] != float64(200) {
++		t.Fatalf("unexpected outbound entry: %v", entry)
++	}
++	if entry["host"] != "upstream.test" {
++		t.Fatalf("host missing: %v", entry["host"])
++	}
++	query, _ := entry["query"].(map[string]any)
++	apiKey, _ := query["api_key"].([]any)
++	if apiKey == nil || apiKey[0] != "sekrit" {
++		t.Fatalf("query api_key must be verbatim: %v", query)
++	}
++	headers, _ := entry["headers"].(map[string]any)
++	tokenValues, _ := headers["X-Emby-Token"].([]any)
++	if len(tokenValues) != 1 || tokenValues[0] != "sekrit" {
++		t.Fatalf("token header must be verbatim: %v", headers["X-Emby-Token"])
++	}
++	capturedBody, _ := entry["body"].(map[string]any)
++	if capturedBody["UserId"] != "up-user" || capturedBody["Pw"] != "sekrit" {
++		t.Fatalf("outbound body must be verbatim: %v", capturedBody)
++	}
++	responseBody, _ := entry["responseBody"].(map[string]any)
++	if responseBody["PlaySessionId"] != "ps-up" {
++		t.Fatalf("outbound JSON response body must be captured: %v", entry["responseBody"])
++	}
++}
++
++func TestTrafficCaptureOutboundLoginBodyVerbatim(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	base := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     make(http.Header),
++			Body:       io.NopCloser(strings.NewReader(`{}`)),
++			Request:    r,
++		}, nil
++	})
++	client := &UpstreamClient{ID: "srv1", transport: base}
++	useActiveCapture(t, capture)
++	transport := client.diagnosticTransport(context.Background(), "normal").(*outboundDiagnosticTransport)
++	req, _ := http.NewRequest(http.MethodPost, "http://upstream.test/Users/AuthenticateByName", strings.NewReader(`{"Username":"u","Pw":"sekrit"}`))
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry := findCaptureEntry(readCaptureLines(t, abs), "outbound", "/Users/AuthenticateByName")
++	if entry == nil {
++		t.Fatalf("no login entry recorded")
++	}
++	capturedBody, _ := entry["body"].(map[string]any)
++	if capturedBody["Username"] != "u" || capturedBody["Pw"] != "sekrit" {
++		t.Fatalf("login body must be captured verbatim: %v", capturedBody)
++	}
++}
++
++func TestTrafficCaptureMediaResponsesMetadataOnly(t *testing.T) {
++	const marker = "MEDIA-PAYLOAD-MARKER-do-not-store"
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	// Inbound direction: a video response is counted, never buffered.
++	app := &App{TrafficCapture: capture}
++	inbound := app.loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "video/mp4")
++		_, _ = w.Write([]byte(marker))
++	}))
++	inbound.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/Videos/item1/stream.mp4", nil))
++
++	// Outbound direction: a video response is recorded at hop time with the
++	// media marker; the caller still reads every byte.
++	base := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
++		header := make(http.Header)
++		header.Set("Content-Type", "video/mp4")
++		return &http.Response{
++			StatusCode:    http.StatusPartialContent,
++			Header:        header,
++			ContentLength: int64(len(marker)),
++			Body:          io.NopCloser(strings.NewReader(marker)),
++			Request:       r,
++		}, nil
++	})
++	client := &UpstreamClient{ID: "srv1", transport: base}
++	useActiveCapture(t, capture)
++	transport := client.diagnosticTransport(context.Background(), "normal").(*outboundDiagnosticTransport)
++	req, _ := http.NewRequest(http.MethodGet, "http://upstream.test/Videos/item-up/stream.mp4", nil)
++	req.Header.Set("Range", "bytes=0-100")
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, err := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if err != nil || string(raw) != marker {
++		t.Fatalf("media caller must receive the intact payload: %q %v", raw, err)
++	}
++
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rawFile, err := os.ReadFile(abs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(rawFile), marker) {
++		t.Fatal("media payload must never be stored in the capture file")
++	}
++	lines := readCaptureLines(t, abs)
++	inboundEntry := findCaptureEntry(lines, "inbound", "/Videos/item1/stream.mp4")
++	if inboundEntry == nil || inboundEntry["responseBodyOmitted"] != "media" || inboundEntry["responseBody"] != nil {
++		t.Fatalf("inbound media must be metadata-only: %v", inboundEntry)
++	}
++	if inboundEntry["responseBytes"] != float64(len(marker)) {
++		t.Fatalf("inbound media byte count missing: %v", inboundEntry["responseBytes"])
++	}
++	outboundEntry := findCaptureEntry(lines, "outbound", "/Videos/item-up/stream.mp4")
++	if outboundEntry == nil || outboundEntry["responseBodyOmitted"] != "media" || outboundEntry["responseBody"] != nil {
++		t.Fatalf("outbound media must be metadata-only: %v", outboundEntry)
++	}
++	if outboundEntry["responseContentLength"] != float64(len(marker)) {
++		t.Fatalf("outbound media length missing: %v", outboundEntry["responseContentLength"])
++	}
++}
++
++type roundTripperFunc func(*http.Request) (*http.Response, error)
++
++func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestEnvTrafficCaptureEnabled(t *testing.T) {
++	for value, want := range map[string]bool{
++		"":     false,
++		"0":    false,
++		"1":    true,
++		"true": true,
++		"YES":  true,
++		"off":  false,
++	} {
++		t.Setenv(trafficCaptureEnvVar, value)
++		if got := envTrafficCaptureEnabled(); got != want {
++			t.Errorf("EIO_TRAFFIC_CAPTURE=%q: got %v want %v", value, got, want)
++		}
++	}
++}
++
++func TestTrafficCaptureAdminHandlers(t *testing.T) {
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	app := &App{TrafficCapture: capture}
++
++	rr := httptest.NewRecorder()
++	app.handleAdminTrafficCaptureStart(rr, httptest.NewRequest(http.MethodPost, "/admin/api/capture/start", nil))
++	if rr.Code != http.StatusOK {
++		t.Fatalf("start status: %d (%s)", rr.Code, rr.Body.String())
++	}
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureStart(rr, httptest.NewRequest(http.MethodPost, "/admin/api/capture/start", nil))
++	if rr.Code != http.StatusConflict {
++		t.Fatalf("second start must conflict: %d", rr.Code)
++	}
++	capture.RecordOutbound(trafficCaptureEntry{Type: "outbound", Path: "/Items/x/PlaybackInfo"})
++
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureSessions(rr, httptest.NewRequest(http.MethodGet, "/admin/api/capture/sessions", nil))
++	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "capture-") {
++		t.Fatalf("sessions list: %d %s", rr.Code, rr.Body.String())
++	}
++	var sessions []TrafficCaptureFileInfo
++	if err := json.Unmarshal(rr.Body.Bytes(), &sessions); err != nil || len(sessions) != 1 {
++		t.Fatalf("sessions decode: %v %+v", err, sessions)
++	}
++
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureDownload(rr, httptest.NewRequest(http.MethodGet, "/admin/api/capture/download?file="+sessions[0].File, nil))
++	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "/Items/x/PlaybackInfo") {
++		t.Fatalf("download while running: %d %s", rr.Code, rr.Body.String())
++	}
++
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureDownload(rr, httptest.NewRequest(http.MethodGet, "/admin/api/capture/download?file=../escape.jsonl", nil))
++	if rr.Code != http.StatusNotFound {
++		t.Fatalf("traversal download must 404: %d", rr.Code)
++	}
++
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureStop(rr, httptest.NewRequest(http.MethodPost, "/admin/api/capture/stop", nil))
++	if rr.Code != http.StatusOK {
++		t.Fatalf("stop status: %d", rr.Code)
++	}
++	rr = httptest.NewRecorder()
++	app.handleAdminTrafficCaptureStop(rr, httptest.NewRequest(http.MethodPost, "/admin/api/capture/stop", nil))
++	if rr.Code != http.StatusConflict {
++		t.Fatalf("second stop must conflict: %d", rr.Code)
++	}
++}

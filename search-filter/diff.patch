@@ -1,0 +1,387 @@
+diff --git a/internal/backend/local_filter_candidates.go b/internal/backend/local_filter_candidates.go
+index 5740518..089208c 100644
+--- a/internal/backend/local_filter_candidates.go
++++ b/internal/backend/local_filter_candidates.go
+@@ -77,6 +77,7 @@ func (a *App) fetchLocalFilterCandidates(r *http.Request, query url.Values, path
+ 	// value and every other directory predicate exactly as the client sent it.
+ 	f.stripFrom(base)
+ 	ensureSortFields(base)
++	ensureSearchTitleFields(base)
+ 	// 未知虚拟分类 ID 没有可翻译的目标服务器：本地候选集因此只是下界，不能
+ 	// 被当成完整结果发布。
+ 	if a.taxonomyFilterUnknownID(base) {
+@@ -394,6 +395,7 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
+ 		return result
+ 	}
+ 	typeFilters := parseMetadataTypeFilters(serverQuery)
++	searchTerms, filterBySearchTitle := searchTitleTerms(base)
+ 	path := strings.Replace(pathTemplate, "%s", target.client.clientUserID(), 1)
+ 	lookup := metadataLookup{app: a, reqCtx: reqCtx, client: target.client, session: session, takeBudget: session.catalog.tryAcquire}
+ 	for _, batch := range localFilterIDBatches(target.ids) {
+@@ -416,6 +418,9 @@ func (a *App) fetchLocalFilterTarget(ctx context.Context, reqCtx *RequestContext
+ 		// Validate the raw envelope first: TotalRecordCount can include rows
+ 		// that the upstream returned despite the requested type constraints.
+ 		for _, item := range items {
++			if filterBySearchTitle && !itemMatchesSearchTitle(item, searchTerms) {
++				continue
++			}
+ 			match, known := typeFilters.matches(item)
+ 			if !known {
+ 				partial = true
+diff --git a/internal/backend/media_items_scan.go b/internal/backend/media_items_scan.go
+index 37fdc51..a6bab79 100644
+--- a/internal/backend/media_items_scan.go
++++ b/internal/backend/media_items_scan.go
+@@ -68,6 +68,7 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
+ 			return nil, errTaxonomyQueryNotTranslatable
+ 		}
+ 		pageQuery = translatedQuery
++		ensureSearchTitleFields(pageQuery)
+ 		setQueryValue(pageQuery, "StartIndex", strconv.Itoa(startIndex))
+ 		setQueryValue(pageQuery, "Limit", strconv.Itoa(window))
+ 		return pageQuery, nil
+@@ -107,7 +108,10 @@ func (a *App) fetchMergedItemsFromUpstream(ctx context.Context, reqCtx *RequestC
+ 		spec.InitialWindow = spec.RoundCandidates
+ 	}
+ 	view, fillErr := a.catalogSnapshots.Fill(ctx, key, spec, fetchPage)
+-	return view.Items, view.Complete, !view.Complete, fillErr
++	// Filter after the snapshot scan: paging offsets and completeness are
++	// measured against the raw upstream rows, and only the rows handed to the
++	// merger must be real search hits.
++	return filterSearchTitleItems(view.Items, query), view.Complete, !view.Complete, fillErr
+ }
+ 
+ // requestMergedCandidateSet asks the upstreams for the candidate set instead of the
+diff --git a/internal/backend/search_filter.go b/internal/backend/search_filter.go
+new file mode 100644
+index 0000000..28ebb31
+--- /dev/null
++++ b/internal/backend/search_filter.go
+@@ -0,0 +1,122 @@
++package backend
++
++import (
++	"net/url"
++	"strings"
++	"unicode"
++)
++
++// Some upstream Emby deployments answer CJK search terms with large numbers of
++// unrelated rows (one upstream returned nearly its whole library for "遮天").
++// Merged search results are sorted by the client's SortBy, so that pollution
++// pushes the real matches off the first page.
++//
++// Emby resolves CJK SearchTerm queries against item titles. For queries that
++// contain Han characters, keep only items whose title fields contain every
++// whitespace-separated search token. ASCII-only queries are left alone:
++// upstreams also match them by pinyin or localized OriginalTitle in ways that
++// are not visible in the item titles.
++func searchTitleTerms(query url.Values) ([]string, bool) {
++	raw := strings.TrimSpace(queryValue(query, "SearchTerm"))
++	if raw == "" || !containsHan(raw) {
++		return nil, false
++	}
++	terms := make([]string, 0, 2)
++	for _, field := range strings.Fields(raw) {
++		if term := normalizeSearchTitleText(field); term != "" {
++			terms = append(terms, term)
++		}
++	}
++	if len(terms) == 0 {
++		return nil, false
++	}
++	return terms, true
++}
++
++func containsHan(value string) bool {
++	for _, r := range value {
++		if unicode.Is(unicode.Han, r) {
++			return true
++		}
++	}
++	return false
++}
++
++// normalizeSearchTitleText folds case and drops whitespace and punctuation so
++// "Spider-Man" and "spider man" compare equal while CJK characters stay intact.
++func normalizeSearchTitleText(value string) string {
++	var b strings.Builder
++	for _, r := range strings.ToLower(value) {
++		if unicode.IsLetter(r) || unicode.IsDigit(r) {
++			b.WriteRune(r)
++		}
++	}
++	return b.String()
++}
++
++// searchItemTitleFields are the fields an Emby title search can match. Path is
++// deliberately excluded: it contains library directory names and would let
++// unrelated rows through when a query names a folder.
++var searchItemTitleFields = [...]string{
++	"Name", "OriginalTitle", "SortName", "ForcedSortName", "FileName", "SeriesName",
++}
++
++func itemMatchesSearchTitle(item map[string]any, terms []string) bool {
++	fields := make([]string, 0, len(searchItemTitleFields))
++	for _, field := range searchItemTitleFields {
++		if value, ok := item[field].(string); ok && value != "" {
++			fields = append(fields, normalizeSearchTitleText(value))
++		}
++	}
++	if len(fields) == 0 {
++		return false
++	}
++	for _, term := range terms {
++		found := false
++		for _, value := range fields {
++			if strings.Contains(value, term) {
++				found = true
++				break
++			}
++		}
++		if !found {
++			return false
++		}
++	}
++	return true
++}
++
++func filterSearchTitleItems(items []map[string]any, query url.Values) []map[string]any {
++	terms, ok := searchTitleTerms(query)
++	if !ok {
++		return items
++	}
++	kept := make([]map[string]any, 0, len(items))
++	for _, item := range items {
++		if itemMatchesSearchTitle(item, terms) {
++			kept = append(kept, item)
++		}
++	}
++	return kept
++}
++
++// ensureSearchTitleFields asks upstreams for OriginalTitle on filtered search
++// queries: the filter checks it, and clients rarely request it themselves, but
++// upstreams resolve the field before projecting requested Fields.
++func ensureSearchTitleFields(values url.Values) {
++	if _, ok := searchTitleTerms(values); !ok {
++		return
++	}
++	key := queryKey(values, "Fields")
++	if key == "" {
++		key = "Fields"
++	}
++	existing := splitQueryList(strings.Join(values[key], ","))
++	for _, field := range existing {
++		if strings.EqualFold(field, "OriginalTitle") {
++			return
++		}
++	}
++	existing = append(existing, "OriginalTitle")
++	values.Set(key, strings.Join(existing, ","))
++}
+diff --git a/internal/backend/search_filter_test.go b/internal/backend/search_filter_test.go
+new file mode 100644
+index 0000000..8c17dc8
+--- /dev/null
++++ b/internal/backend/search_filter_test.go
+@@ -0,0 +1,199 @@
++package backend
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func TestSearchTitleTerms(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		query url.Values
++		want  []string
++		ok    bool
++	}{
++		{"CJK single", url.Values{"SearchTerm": {"遮天"}}, []string{"遮天"}, true},
++		{"CJK tokens normalized", url.Values{"SearchTerm": {" 遮天  4K "}}, []string{"遮天", "4k"}, true},
++		{"punctuation folded", url.Values{"SearchTerm": {"遮天：禁区"}}, []string{"遮天禁区"}, true},
++		{"mixed Han and Latin", url.Values{"SearchTerm": {"spider 蛛"}}, []string{"spider", "蛛"}, true},
++		{"ASCII left alone", url.Values{"SearchTerm": {"Breaking Bad"}}, nil, false},
++		{"no Han in katakana", url.Values{"SearchTerm": {"エマージェンシー"}}, nil, false},
++		{"empty", url.Values{"SearchTerm": {"  "}}, nil, false},
++		{"absent", url.Values{}, nil, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, ok := searchTitleTerms(tc.query)
++			if ok != tc.ok {
++				t.Fatalf("searchTitleTerms ok=%v, want %v", ok, tc.ok)
++			}
++			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
++				t.Fatalf("searchTitleTerms=%v, want %v", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestFilterSearchTitleItemsDropsUpstreamPollution(t *testing.T) {
++	items := []map[string]any{
++		{"Id": "1", "Name": "遮天"},
++		{"Id": "2", "Name": "119紧急呼叫", "OriginalTitle": "119エマージェンシーコール"},
++		{"Id": "3", "Name": "进击的巨人", "OriginalTitle": "進撃の巨人"},
++		{"Id": "4", "Name": "手遮天"},
++		{"Id": "5", "Name": "神奇4侠：初露锋芒", "FileName": "神奇4侠：初露锋芒 (2025) 4K.mkv"},
++		{"Id": "6", "Name": "遮天剧场版：背棺战王腾", "FileName": "遮天剧场版：背棺战王腾 (2026) 4K.mkv"},
++		{"Id": "7", "Name": "C+侦探", "SortName": "c+侦探"},
++		{"Id": "8", "Name": "小城良方", "OriginalTitle": "小城良方"},
++		{"Id": "9", "Name": "无标题行", "SeriesName": "遮天系列"},
++	}
++	names := func(rows []map[string]any) string {
++		out := make([]string, len(rows))
++		for i, row := range rows {
++			out[i], _ = row["Id"].(string)
++		}
++		return strings.Join(out, ",")
++	}
++	for _, tc := range []struct {
++		term string
++		want string
++	}{
++		{"遮天", "1,4,6,9"},
++		{"遮天 4k", "6"},
++		{"進撃の巨人", "3"},
++		{"小城良方", "8"},
++		{"遮天XYZ", ""},
++		{"c+侦探", "7"},
++	} {
++		got := filterSearchTitleItems(items, url.Values{"SearchTerm": {tc.term}})
++		if names(got) != tc.want {
++			t.Fatalf("filter(%q) = %s, want %s", tc.term, names(got), tc.want)
++		}
++	}
++
++	if got := filterSearchTitleItems(items, url.Values{"SearchTerm": {"Breaking Bad"}}); len(got) != len(items) {
++		t.Fatalf("ASCII search must not be filtered: got %d rows, want %d", len(got), len(items))
++	}
++}
++
++func TestEnsureSearchTitleFields(t *testing.T) {
++	cjk := url.Values{"SearchTerm": {"遮天"}}
++	ensureSearchTitleFields(cjk)
++	if cjk.Get("Fields") != "OriginalTitle" {
++		t.Fatalf("Fields=%q, want OriginalTitle", cjk.Get("Fields"))
++	}
++	ensureSearchTitleFields(cjk)
++	if cjk.Get("Fields") != "OriginalTitle" {
++		t.Fatalf("ensureSearchTitleFields must be idempotent: %q", cjk.Get("Fields"))
++	}
++
++	existing := url.Values{"SearchTerm": {"遮天"}, "Fields": {"SortName,originaltitle"}}
++	ensureSearchTitleFields(existing)
++	if existing.Get("Fields") != "SortName,originaltitle" {
++		t.Fatalf("existing OriginalTitle must be kept once: %q", existing.Get("Fields"))
++	}
++
++	added := url.Values{"SearchTerm": {"遮天"}, "Fields": {"SortName,Overview"}}
++	ensureSearchTitleFields(added)
++	if added.Get("Fields") != "SortName,Overview,OriginalTitle" {
++		t.Fatalf("Fields=%q, want existing fields plus OriginalTitle", added.Get("Fields"))
++	}
++
++	ascii := url.Values{"SearchTerm": {"Breaking Bad"}, "Fields": {"SortName"}}
++	ensureSearchTitleFields(ascii)
++	if ascii.Get("Fields") != "SortName" {
++		t.Fatalf("ASCII query must not add OriginalTitle: %q", ascii.Get("Fields"))
++	}
++}
++
++func newSearchFilterTestClient(t *testing.T, handler http.HandlerFunc) *UpstreamClient {
++	t.Helper()
++	srv := httptest.NewServer(handler)
++	t.Cleanup(srv.Close)
++	cfg := UpstreamConfig{
++		ID: "srv1", Name: "Fixture", URL: srv.URL, SpoofClient: "custom",
++		CustomUserAgent: "Hills Windows/1.7.2 (windows; 26100.ge_release.240331-1435)",
++		CustomClient:    "Hills Windows", CustomClientVersion: "1.7.2",
++		CustomDeviceName: "Win11", CustomDeviceId: "2a90d4cb23597dc7a811101a1ad43a24",
++	}
++	client := newUpstreamClient(Config{}, cfg, 0, nil)
++	client.setOnline("up-token", "up-user-1")
++	return client
++}
++
++func TestFetchMergedItemsFromUpstreamFiltersCJKSearchResults(t *testing.T) {
++	var mu sync.Mutex
++	var seen []url.Values
++	client := newSearchFilterTestClient(t, func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		seen = append(seen, r.URL.Query())
++		mu.Unlock()
++		writeJSON(w, http.StatusOK, map[string]any{
++			"Items": []any{
++				map[string]any{"Id": "1", "Name": "遮天", "Type": "Series"},
++				map[string]any{"Id": "2", "Name": "119紧急呼叫", "OriginalTitle": "119エマージェンシーコール", "Type": "Series"},
++				map[string]any{"Id": "3", "Name": "进击的巨人", "OriginalTitle": "進撃の巨人", "Type": "Series"},
++				map[string]any{"Id": "4", "Name": "手遮天", "Type": "Movie"},
++			},
++			"TotalRecordCount": 4,
++		})
++	})
++	app := &App{Identity: NewClientIdentityService()}
++
++	search := func(term string) []map[string]any {
++		query := url.Values{
++			"SearchTerm":       {term},
++			"IncludeItemTypes": {"Movie,Series"},
++			"Recursive":        {"true"},
++			"Fields":           {"SortName"},
++			"SortBy":           {"SortName"},
++			"SortOrder":        {"Ascending"},
++		}
++		items, complete, truncated, err := app.fetchMergedItemsFromUpstream(context.Background(), nil, client, "/Users/%s/Items", query, nil, newCatalogRequestBudget())
++		if err != nil {
++			t.Fatalf("fetchMergedItemsFromUpstream(%q): %v", term, err)
++		}
++		if !complete || truncated {
++			t.Fatalf("fetchMergedItemsFromUpstream(%q): complete=%v truncated=%v, want a complete scan", term, complete, truncated)
++		}
++		return items
++	}
++	ids := func(items []map[string]any) string {
++		out := make([]string, len(items))
++		for i, item := range items {
++			out[i], _ = item["Id"].(string)
++		}
++		return strings.Join(out, ",")
++	}
++
++	if got := ids(search("遮天")); got != "1,4" {
++		t.Fatalf("遮天 search returned %s, want only real title matches 1,4", got)
++	}
++	// The raw snapshot is cached: the same query must filter identically on reuse.
++	if got := ids(search("遮天")); got != "1,4" {
++		t.Fatalf("repeated 遮天 search returned %s, want 1,4", got)
++	}
++	if got := ids(search("進撃の巨人")); got != "3" {
++		t.Fatalf("OriginalTitle search returned %s, want 3", got)
++	}
++	if got := ids(search("Breaking Bad")); got != "1,2,3,4" {
++		t.Fatalf("ASCII search must keep every upstream row: got %s", got)
++	}
++
++	mu.Lock()
++	defer mu.Unlock()
++	if len(seen) != 3 {
++		t.Fatalf("upstream received %d requests, want 3 (one per distinct query, snapshot reused)", len(seen))
++	}
++	for i, query := range seen[:2] {
++		if !strings.Contains(query.Get("Fields"), "OriginalTitle") {
++			t.Fatalf("CJK search request %d Fields=%q must request OriginalTitle", i, query.Get("Fields"))
++		}
++	}
++	if strings.Contains(seen[2].Get("Fields"), "OriginalTitle") {
++		t.Fatalf("ASCII search Fields=%q must stay untouched", seen[2].Get("Fields"))
++	}
++}

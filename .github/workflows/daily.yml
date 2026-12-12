@@ -1,0 +1,144 @@
+---
+name: Daily upstream, patches, image
+
+# Every day (and by hand): check out ArizeSky/Emby-In-One at its latest
+# main, gate the patched tree, smoke-test the image, and publish
+# linux/amd64 :latest (this deployment runs amd64).
+#
+# Upstream moves slowly — weeks can pass without a commit — so the job
+# first compares the published image's labels (upstream SHA + this repo's
+# SHA) against the tree: an unchanged tree is skipped entirely. A changed
+# tree runs patch.sh (apply patches, vet, gofmt, full test suite — a red
+# publishes nothing), smoke-tests with upstream's own smoke script, and
+# publishes. No releases are published, and upstream is never forked or
+# branched — its code is a build input. If a patch drifts, patch.sh fails
+# naming it; regenerate that topic's diff.patch per its README (and the
+# root README) and push.
+#
+# The dev box never compiles this tree: the SQLite driver is cgo over a
+# vendored amalgamation and a local compile OOM-froze it twice. CI is
+# the only builder, hence GOMAXPROCS=1/-p=1 (upstream ci.yml's own
+# settings) so parallel amalgamation compiles cannot OOM the runner.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * *"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/emby-in-one
+  GOMAXPROCS: 1
+  GOFLAGS: -p=1
+
+jobs:
+  build:
+    name: build and publish :latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    # As upstream's docker.yml: a fixed epoch, so unchanged layers keep
+    # their digests and an image update downloads only what changed.
+    env:
+      SOURCE_DATE_EPOCH: 0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check out upstream main
+        uses: actions/checkout@v7
+        with:
+          repository: ArizeSky/Emby-In-One
+          ref: main
+          path: upstream
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Skip state: the published image's label pair (upstream SHA, deploy
+      # SHA) proves that exact tree is already published.
+      - name: Check published image (skip unchanged tree)
+        id: state
+        run: |
+          main_sha=$(git -C upstream rev-parse HEAD)
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          gopath_bin="$(go env GOPATH)/bin"
+          export PATH="$gopath_bin:$PATH"
+          go install github.com/google/go-containerregistry/cmd/crane@v0.19.1
+          skip=false
+          cfg=$(crane config "$IMAGE:latest" 2>/dev/null || true)
+          if [ "$(printf '%s' "$cfg" | jq -r '.config.Labels["io.zydou.eio-upstream-sha"] // empty')" = "$main_sha" ] \
+            && [ "$(printf '%s' "$cfg" | jq -r '.config.Labels["io.zydou.eio-deploy-sha"] // empty')" = "$GITHUB_SHA" ]; then
+            skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo ":latest: skip=$skip (main $main_sha)"
+
+      - name: Gate tree (patch.sh)
+        if: steps.state.outputs.skip != 'true'
+        working-directory: upstream
+        run: bash ../patch.sh
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.state.outputs.skip != 'true'
+
+      - name: Smoke test image (upstream's smoke script)
+        if: steps.state.outputs.skip != 'true'
+        env:
+          TREE_SHA: ${{ steps.state.outputs.main_sha }}
+        run: |
+          docker build --load \
+            --cache-from type=gha,scope=amd64 \
+            --cache-to type=gha,scope=amd64,mode=max \
+            --build-arg VERSION="$TREE_SHA" \
+            --build-arg REVISION="$TREE_SHA" \
+            -t eio-smoke upstream
+
+          EIO_PLATFORM=linux/amd64 bash upstream/scripts/docker-image-smoke.sh \
+            eio-smoke "$TREE_SHA" "$TREE_SHA"
+
+      - name: Build and push :latest
+        if: steps.state.outputs.skip != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: upstream
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:latest
+          provenance: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            io.zydou.eio-upstream-sha=${{ steps.state.outputs.main_sha }}
+            io.zydou.eio-deploy-sha=${{ github.sha }}
+          build-args: |
+            VERSION=${{ steps.state.outputs.main_sha }}
+            REVISION=${{ steps.state.outputs.main_sha }}
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,scope=amd64,mode=max
+
+      - name: Job summary
+        if: always()
+        env:
+          SKIP: ${{ steps.state.outputs.skip }}
+          TREE_SHA: ${{ steps.state.outputs.main_sha }}
+        run: |
+          if [ "$SKIP" = "true" ]; then
+            echo "Upstream main unchanged at $TREE_SHA — test/build/publish skipped; $IMAGE:latest already carries this tree." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Published $IMAGE:latest from upstream main at $TREE_SHA." >> "$GITHUB_STEP_SUMMARY"
+          fi
