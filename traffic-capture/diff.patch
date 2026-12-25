@@ -103,7 +103,7 @@ index 0000000..cde0627
 +	http.ServeFile(w, r, path)
 +}
 diff --git a/internal/backend/middleware.go b/internal/backend/middleware.go
-index e33aacb..058e695 100644
+index be92dac..3780f36 100644
 --- a/internal/backend/middleware.go
 +++ b/internal/backend/middleware.go
 @@ -1,6 +1,7 @@
@@ -184,7 +184,7 @@ index e33aacb..058e695 100644
  		start := time.Now()
  		tokenSource := identifyTokenSource(r)
  		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
--		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, r.URL.Path, tokenSource, trace.id)
+-		a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, loggedPath(r), tokenSource, trace.id)
 +		// Traffic capture (opt-in, see traffic_capture.go): snapshot the body
 +		// before the handler consumes it, restoring the full stream either
 +		// way, credentials included — the file is administrator-only. When
@@ -200,11 +200,11 @@ index e33aacb..058e695 100644
 +			}
 +		}
 +		if a.Logger != nil {
-+			a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, r.URL.Path, tokenSource, trace.id)
++			a.Logger.Debugf("→ %s %s [auth:%s] [trace:%s]", r.Method, loggedPath(r), tokenSource, trace.id)
 +		}
  		next.ServeHTTP(sc, r)
  		ms := time.Since(start).Milliseconds()
--		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, r.URL.Path, sc.status, ms, tokenSource, trace.id)
+-		msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, loggedPath(r), sc.status, ms, tokenSource, trace.id)
 -		switch {
 -		case sc.status >= 500:
 -			a.Logger.Errorf("%s", msg)
@@ -213,7 +213,7 @@ index e33aacb..058e695 100644
 -		default:
 -			a.Logger.Debugf("%s", msg)
 +		if a.Logger != nil {
-+			msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, r.URL.Path, sc.status, ms, tokenSource, trace.id)
++			msg := fmt.Sprintf("%s %s → %d (%dms) [auth:%s] [trace:%s]", r.Method, loggedPath(r), sc.status, ms, tokenSource, trace.id)
 +			switch {
 +			case sc.status >= 500:
 +				a.Logger.Errorf("%s", msg)
@@ -412,10 +412,10 @@ index e11e42e..28169f3 100644
  	return response, err
  }
 diff --git a/internal/backend/routes.go b/internal/backend/routes.go
-index 8624220..3e4c51c 100644
+index f430504..e7a99f3 100644
 --- a/internal/backend/routes.go
 +++ b/internal/backend/routes.go
-@@ -64,6 +64,11 @@ func (a *App) Handler() http.Handler {
+@@ -67,6 +67,11 @@ func (a *App) Handler() http.Handler {
  	mux.HandleFunc("GET /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogs)))
  	mux.HandleFunc("GET /admin/api/logs/download", a.withContext(a.requireAdmin(a.handleAdminLogsDownload)))
  	mux.HandleFunc("DELETE /admin/api/logs", a.withContext(a.requireAdmin(a.handleAdminLogsClear)))
@@ -428,10 +428,10 @@ index 8624220..3e4c51c 100644
  	mux.HandleFunc("POST /admin/api/users", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUsersCreate))))
  	mux.HandleFunc("PUT /admin/api/users/{id}", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUsersUpdate))))
 diff --git a/internal/backend/server.go b/internal/backend/server.go
-index 6a0a018..ef5237e 100644
+index 227219d..d7c45ac 100644
 --- a/internal/backend/server.go
 +++ b/internal/backend/server.go
-@@ -31,6 +31,12 @@ type App struct {
+@@ -32,6 +32,12 @@ type App struct {
  	// nil when the shared SQLite database or the schema is unavailable; every
  	// call site stays nil-safe and never turns that into "disabled".
  	UpstreamActivity *UpstreamActivityStore
@@ -444,7 +444,7 @@ index 6a0a018..ef5237e 100644
  	// ThemeStore owns the /web theme catalog, the anonymous site default and
  	// per-user appearance preferences. It is nil when the shared SQLite handle
  	// or the resource root is unusable; handlers stay nil-safe, /web falls back
-@@ -148,6 +154,7 @@ func NewApp() (*App, error) {
+@@ -157,6 +163,7 @@ func NewApp() (*App, error) {
  	cfg := configStore.Snapshot()
  	logger := NewLogger(LogConfig{DataDir: cfg.DataDir})
  	logTimeoutNotice(logger, cfg.Timeouts)
@@ -452,7 +452,7 @@ index 6a0a018..ef5237e 100644
  	profile := profileFor(cfg.Server.ResourceProfile)
  	if cfg.Server.ResourceProfile == lowProfile {
  		applyLowRuntime(logger)
-@@ -171,6 +178,7 @@ func NewApp() (*App, error) {
+@@ -184,6 +191,7 @@ func NewApp() (*App, error) {
  		return nil, err
  	}
  	upstream := NewUpstreamPool(cfg, logger)
@@ -460,7 +460,7 @@ index 6a0a018..ef5237e 100644
  	upstream.LoginAll()
  
  	var userStore *UserStore
-@@ -264,6 +272,7 @@ func NewApp() (*App, error) {
+@@ -280,6 +288,7 @@ func NewApp() (*App, error) {
  		WatchStore:           watchStore,
  		HiddenLibraries:      hiddenLibraries,
  		UpstreamActivity:     upstreamActivity,
@@ -468,7 +468,7 @@ index 6a0a018..ef5237e 100644
  		ThemeStore:           themeStore,
  		ClientPreferences:    clientPreferences,
  		LocalMediaLists:      localMediaLists,
-@@ -306,6 +315,16 @@ func NewApp() (*App, error) {
+@@ -325,6 +334,16 @@ func NewApp() (*App, error) {
  	// failure is logged inside and never blocks startup or playback.
  	app.ensureUpstreamActivityScopes()
  	app.recoverUpstreamDeletions()
@@ -485,7 +485,7 @@ index 6a0a018..ef5237e 100644
  	// Converge local list member references that outlived their ID mappings (a
  	// crash between a permanent upstream removal and its cleanup). A temporary
  	// offline server keeps its mappings and is never pruned.
-@@ -398,6 +417,11 @@ func (a *App) closeAll() error {
+@@ -422,6 +441,11 @@ func (a *App) closeAll() error {
  			closeErr = err
  		}
  	}
