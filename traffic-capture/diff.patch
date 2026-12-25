@@ -103,7 +103,7 @@ index 0000000..cde0627
 +	http.ServeFile(w, r, path)
 +}
 diff --git a/internal/backend/middleware.go b/internal/backend/middleware.go
-index be92dac..3780f36 100644
+index be92dac..acac044 100644
 --- a/internal/backend/middleware.go
 +++ b/internal/backend/middleware.go
 @@ -1,6 +1,7 @@
@@ -180,7 +180,7 @@ index be92dac..3780f36 100644
  			next.ServeHTTP(w, r)
  			return
  		}
-@@ -109,17 +151,71 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+@@ -109,17 +151,77 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
  		start := time.Now()
  		tokenSource := identifyTokenSource(r)
  		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK}
@@ -192,11 +192,20 @@ index be92dac..3780f36 100644
 +		captureOn := a.TrafficCapture.Enabled()
 +		var captureBody []byte
 +		var captureBodyTruncated bool
++		var captureActor string
 +		if captureOn {
 +			sc.captureBuf = new(bytes.Buffer)
 +			sc.capturePath = r.URL.Path
 +			if r.Body != nil && r.ContentLength != 0 {
 +				captureBody, captureBodyTruncated = readCaptureRequestBody(r)
++			}
++			// Resolve the acting account before the handler, for the same
++			// reason serveAdminAPIWithAudit does: logout, password change and
++			// user deletion revoke the presented token while the request runs.
++			if a.Auth != nil {
++				if info := a.Auth.ValidateToken(extractToken(r)); info != nil {
++					captureActor = info.Username
++				}
 +			}
 +		}
 +		if a.Logger != nil {
@@ -227,6 +236,7 @@ index be92dac..3780f36 100644
 +			entry := trafficCaptureEntry{
 +				Type:                "inbound",
 +				Trace:               trace.id,
++				Actor:               captureActor,
 +				Method:              r.Method,
 +				Path:                r.URL.Path,
 +				Query:               captureQueryValues(r.URL.Query()),
@@ -242,9 +252,10 @@ index be92dac..3780f36 100644
 +				entry.BodyTruncated = captureBodyTruncated
 +			}
 +			if sc.captureDecided && sc.captureBody && sc.bytesWritten > 0 {
-+				entry.ResponseBody = captureBodyValue(sc.captureBuf.Bytes(), sc.Header().Get("Content-Type"))
++				body, decodedTruncated := decodeCapturedBody(sc.captureBuf.Bytes(), sc.Header().Get("Content-Encoding"))
++				entry.ResponseBody = captureBodyValue(body, sc.Header().Get("Content-Type"))
 +				entry.ResponseBodyBytes = sc.bytesWritten
-+				entry.ResponseBodyTruncated = sc.captureTruncated
++				entry.ResponseBodyTruncated = sc.captureTruncated || decodedTruncated
 +			} else if sc.bytesWritten > 0 {
 +				// Real media payload: metadata only (above), never content.
 +				entry.ResponseBodyOmitted = "media"
@@ -252,16 +263,11 @@ index be92dac..3780f36 100644
 +			if a.ConfigStore != nil {
 +				entry.ClientIP = clientIP(r, a.ConfigStore.Snapshot().Server.TrustProxy)
 +			}
-+			if a.Auth != nil {
-+				if info := a.Auth.ValidateToken(extractToken(r)); info != nil {
-+					entry.Actor = info.Username
-+				}
-+			}
 +			a.TrafficCapture.RecordInbound(entry)
  		}
  	})
  }
-@@ -129,6 +225,10 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+@@ -129,6 +231,10 @@ func (a *App) loggingMiddleware(next http.Handler) http.Handler {
  // one is logged with the acting account. Request bodies and query strings are never
  // logged: they carry passwords and API keys.
  func (a *App) serveAdminAPIWithAudit(next http.Handler, w http.ResponseWriter, r *http.Request) {
@@ -273,7 +279,7 @@ index be92dac..3780f36 100644
  	start := time.Now()
  	// Resolve the acting account before the handler: logout, password change and
 diff --git a/internal/backend/outbound_trace.go b/internal/backend/outbound_trace.go
-index e11e42e..28169f3 100644
+index e11e42e..26a2269 100644
 --- a/internal/backend/outbound_trace.go
 +++ b/internal/backend/outbound_trace.go
 @@ -73,17 +73,22 @@ type outboundDiagnosticTransport struct {
@@ -328,7 +334,7 @@ index e11e42e..28169f3 100644
  			} else {
  				redirect = "invalid-location"
  			}
-@@ -177,17 +194,74 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
+@@ -177,17 +194,75 @@ func (d *outboundDiagnosticTransport) RoundTrip(r *http.Request) (*http.Response
  		source = diagnosticIdentitySource(req.Playback.Identity.Source)
  	}
  	message := fmt.Sprintf("outbound trace=%s hop=%d server=%s attempt=%s purpose=%s route=%s target=%s origin=%s method=%s status=%d duration_ms=%d header_auth=%t query_auth=%s identity_source=%s ua=%t client_identity=%t device_identity=%t redirect=%s error=%s",
@@ -385,9 +391,10 @@ index e11e42e..28169f3 100644
 +			// it; the entry is written when the body finishes. The wrapped
 +			// stream stays byte-transparent for the real caller.
 +			response.Body = newTrafficCaptureResponseBody(response.Body, func(raw []byte, truncated bool, total int64) {
-+				entry.ResponseBody = captureBodyValue(raw, responseContentType)
++				body, decodedTruncated := decodeCapturedBody(raw, response.Header.Get("Content-Encoding"))
++				entry.ResponseBody = captureBodyValue(body, responseContentType)
 +				entry.ResponseBodyBytes = total
-+				entry.ResponseBodyTruncated = truncated
++				entry.ResponseBodyTruncated = truncated || decodedTruncated
 +				d.capture.RecordOutbound(entry)
 +			})
 +		} else {
@@ -499,14 +506,15 @@ index 227219d..d7c45ac 100644
  
 diff --git a/internal/backend/traffic_capture.go b/internal/backend/traffic_capture.go
 new file mode 100644
-index 0000000..6d4f96e
+index 0000000..e7bb4cd
 --- /dev/null
 +++ b/internal/backend/traffic_capture.go
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,633 @@
 +package backend
 +
 +import (
 +	"bytes"
++	"compress/gzip"
 +	"crypto/rand"
 +	"encoding/hex"
 +	"encoding/json"
@@ -1047,6 +1055,33 @@ index 0000000..6d4f96e
 +	return map[string]any{"binary": true, "bytes": len(raw)}
 +}
 +
++// decodeCapturedBody returns the plaintext of a captured response body when
++// the hop carried Content-Encoding: gzip, so the record holds readable JSON
++// instead of a binary marker. EIO's gzipResponse sits inside
++// loggingMiddleware and RequestJSON negotiates gzip before the transport tee,
++// so both capture paths see the compressed stream. Only gzip is decoded (the
++// one encoding EIO itself negotiates); any other encoding, and a stream that
++// does not decompress, is returned unchanged and renders as binary. A
++// truncated compressed prefix still yields its readable prefix.
++func decodeCapturedBody(raw []byte, contentEncoding string) (body []byte, truncated bool) {
++	if len(raw) == 0 || !strings.EqualFold(strings.TrimSpace(contentEncoding), "gzip") {
++		return raw, false
++	}
++	reader, err := gzip.NewReader(bytes.NewReader(raw))
++	if err != nil {
++		return raw, false
++	}
++	defer reader.Close()
++	body, _ = io.ReadAll(io.LimitReader(reader, trafficCaptureMaxBodyBytes+1))
++	if len(body) == 0 {
++		return raw, false
++	}
++	if len(body) > trafficCaptureMaxBodyBytes {
++		return body[:trafficCaptureMaxBodyBytes], true
++	}
++	return body, false
++}
++
 +// readCaptureRequestBody reads at most trafficCaptureMaxBodyBytes+1 bytes of
 +// an inbound body for the record (reporting truncation past the cap) and
 +// always restores a body that yields the complete original stream, so the
@@ -1110,13 +1145,15 @@ index 0000000..6d4f96e
 +}
 diff --git a/internal/backend/traffic_capture_test.go b/internal/backend/traffic_capture_test.go
 new file mode 100644
-index 0000000..a2aafee
+index 0000000..5b91828
 --- /dev/null
 +++ b/internal/backend/traffic_capture_test.go
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,673 @@
 +package backend
 +
 +import (
++	"bytes"
++	"compress/gzip"
 +	"context"
 +	"encoding/json"
 +	"io"
@@ -1364,6 +1401,47 @@ index 0000000..a2aafee
 +	}
 +}
 +
++func TestTrafficCaptureInboundGzipResponseBody(t *testing.T) {
++	// gzipResponse sits inside loggingMiddleware, so the tee sees compressed
++	// bytes: the record must hold the decoded JSON, not a binary marker.
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	logger := NewLogger(LogConfig{DataDir: dataDir, Level: "error", FileLevel: "error"})
++	t.Cleanup(func() { _ = logger.Close() })
++	app := &App{Logger: logger, TrafficCapture: capture}
++
++	handler := app.loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		w.Header().Set("Content-Encoding", "gzip")
++		gz := gzip.NewWriter(w)
++		_, _ = gz.Write([]byte(`{"Items":[{"Id":"item1"}],"TotalRecordCount":1}`))
++		_ = gz.Close()
++	}))
++	req := httptest.NewRequest(http.MethodGet, "/Users/u1/Items", nil)
++	req.Header.Set("Accept-Encoding", "gzip")
++	handler.ServeHTTP(httptest.NewRecorder(), req)
++
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry := findCaptureEntry(readCaptureLines(t, abs), "inbound", "/Users/u1/Items")
++	if entry == nil {
++		t.Fatalf("no inbound entry recorded")
++	}
++	responseBody, _ := entry["responseBody"].(map[string]any)
++	if responseBody["TotalRecordCount"] != float64(1) {
++		t.Fatalf("gzip JSON response must be captured decoded: %v", entry["responseBody"])
++	}
++}
++
 +func TestTrafficCaptureInboundLoginBodyVerbatim(t *testing.T) {
 +	dataDir := t.TempDir()
 +	capture := NewTrafficCapture(dataDir)
@@ -1491,6 +1569,69 @@ index 0000000..a2aafee
 +	responseBody, _ := entry["responseBody"].(map[string]any)
 +	if responseBody["PlaySessionId"] != "ps-up" {
 +		t.Fatalf("outbound JSON response body must be captured: %v", entry["responseBody"])
++	}
++}
++
++func TestTrafficCaptureOutboundGzipResponseBody(t *testing.T) {
++	// RequestJSON negotiates gzip and decompresses only after RoundTrip, so the
++	// transport tee sees the compressed stream: the record must decode it while
++	// the caller keeps receiving the byte-identical compressed body.
++	dataDir := t.TempDir()
++	capture := NewTrafficCapture(dataDir)
++	status, err := capture.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var compressed bytes.Buffer
++	gz := gzip.NewWriter(&compressed)
++	_, _ = gz.Write([]byte(`{"PlaySessionId":"ps-gz"}`))
++	_ = gz.Close()
++	base := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
++		header := make(http.Header)
++		header.Set("Content-Type", "application/json")
++		header.Set("Content-Encoding", "gzip")
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Header:     header,
++			Body:       io.NopCloser(bytes.NewReader(compressed.Bytes())),
++			Request:    r,
++		}, nil
++	})
++	client := &UpstreamClient{ID: "srv1", Name: "Fixture Upstream", transport: base}
++	useActiveCapture(t, capture)
++	diag := client.diagnosticTransport(context.Background(), "normal")
++
++	req, err := http.NewRequest(http.MethodGet, "http://upstream.test/Items/item-up/PlaybackInfo", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := diag.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, err := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(raw, compressed.Bytes()) {
++		t.Fatalf("caller must receive the intact compressed body, got %q", raw)
++	}
++
++	if _, err := capture.Stop(); err != nil {
++		t.Fatal(err)
++	}
++	abs, err := capture.Resolve(status.File)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entry := findCaptureEntry(readCaptureLines(t, abs), "outbound", "/Items/item-up/PlaybackInfo")
++	if entry == nil {
++		t.Fatalf("no outbound entry recorded")
++	}
++	responseBody, _ := entry["responseBody"].(map[string]any)
++	if responseBody["PlaySessionId"] != "ps-gz" {
++		t.Fatalf("gzip JSON response must be captured decoded: %v", entry["responseBody"])
 +	}
 +}
 +
