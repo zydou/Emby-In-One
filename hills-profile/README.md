@@ -21,6 +21,7 @@ Resident upstreams already receive the captured Hills identity headers on every 
 All rewrites share one gate: the bound upstream is resident mode whose fixed identity's client is `Hills Windows`, and (for PlaybackInfo) the request is not an explicit forced-transcode request. Local bookkeeping is unaffected: only the upstream-bound copies are normalized.
 
 - **PlaybackInfo** (per-instance, in `fetchPlaybackCandidates` in `playback_fanout.go`):
+  - the client's explicit `MediaSourceId` is read before the Hills rewrite (which drops it from the body and query), so the upstream's per-version rating filter still resolves an explicit selection;
   - strict web negotiation: DeviceProfile becomes the captured Hills one (`decodeKeepaliveDeviceProfile()`), web-only top-level fields are deleted and the query gains the `X-Emby-*` identity parameters (see the original `web_profile.go` comment for details);
   - ordinary (non-strict) requests: the same Hills rewrite, then the body is reduced to the captured Hills shape (`DeviceProfile` + `UserId`; player options such as `Enable*`/`Allow*`, `AutoOpenLiveStream`, `MaxStreamingBitrate`, source/track pre-selections are removed) and the query to `UserId`, `IsPlayback=true` and the six `X-Emby-*` identity parameters from the resident identity (`Language` falls back to `zh-cn`); client-supplied query identity values and client-only query options are dropped.
 - **Session events**:

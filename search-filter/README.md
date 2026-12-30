@@ -27,4 +27,4 @@ Limits: filtering covers CJK queries only, matching the observed pollution; ASCI
 
 ## Regenerating
 
-The patch is based on upstream `ed34ef9` (and applies on newer upstream too) plus `traffic-capture/`, `keepalive/` and `hills-profile/` applied in order. Replay the patches in `patch.sh` order; on drift, `git apply --reject`, fix the `.rej`, commit the topic separately, then regenerate with `git diff <parent> <commit> > search-filter/diff.patch`.
+The patch is based on upstream `162c870` (and applies on newer upstream too) plus `traffic-capture/`, `keepalive/` and `hills-profile/` applied in order. Replay the patches in `patch.sh` order; on drift, `git apply --reject`, fix the `.rej`, commit the topic separately, then regenerate with `git diff <parent> <commit> > search-filter/diff.patch`.

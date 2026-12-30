@@ -417,13 +417,17 @@ index 0000000..50fa688
 +	}
 +}
 diff --git a/internal/backend/playback_fanout.go b/internal/backend/playback_fanout.go
-index b61e90b..b64b9a4 100644
+index 70f0fea..cda7dc9 100644
 --- a/internal/backend/playback_fanout.go
 +++ b/internal/backend/playback_fanout.go
-@@ -98,6 +98,17 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
- 				instBody = map[string]any{}
+@@ -101,9 +101,23 @@ func (a *App) fetchPlaybackCandidates(r *http.Request, instances []seriesInstanc
+ 				instBody["UserId"] = inst.Client.clientUserID()
  			}
- 			instBody["UserId"] = inst.Client.clientUserID()
+ 			translateCurrentPlaySession(instBody, inst.Client.ID, a.IDStore)
++			// The Hills rewrites below drop the client's MediaSourceId; keep
++			// the explicit selection so the version-rating filter still sees
++			// which version the client asked for.
++			selected := firstNonEmpty(playbackStringField(instBody, "MediaSourceId"), queryValue(instQuery, "MediaSourceId"))
 +			if strict {
 +				// Strict web negotiation on a resident Hills upstream
 +				// presents the captured Hills profile and query identity
@@ -436,8 +440,11 @@ index b61e90b..b64b9a4 100644
 +				applyHillsClientPlaybackInfo(instBody, instQuery, inst.Client)
 +			}
  			c.payload, c.binding, c.err = a.fetchPlaybackCandidate(fr, inst.Client, inst.OriginalID, instQuery, instBody)
- 			results <- outcome{index, c}
- 		}(index, inst)
+ 			if restricted && c.err == nil {
+-				selected := firstNonEmpty(playbackStringField(instBody, "MediaSourceId"), queryValue(instQuery, "MediaSourceId"))
+ 				c.allowed, c.confirmed = a.filterPlaybackVersions(fr, inst.Client, inst.OriginalID, selected, c.payload)
+ 				if ctx.Err() != nil {
+ 					c.err = ctx.Err()
 diff --git a/internal/backend/playback_routes.go b/internal/backend/playback_routes.go
 index 5257aa7..45e61c9 100644
 --- a/internal/backend/playback_routes.go
@@ -485,10 +492,10 @@ index dcdcd01..8b26455 100644
  		Binding:  binding,
  		Kind:     kind,
 diff --git a/internal/backend/session_userdata.go b/internal/backend/session_userdata.go
-index c48c185..2a5437e 100644
+index 05c1228..9d77316 100644
 --- a/internal/backend/session_userdata.go
 +++ b/internal/backend/session_userdata.go
-@@ -419,7 +419,8 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
+@@ -448,7 +448,8 @@ func (a *App) handleSessionPlaying(w http.ResponseWriter, r *http.Request) {
  	// process; statistics are only written for a confirmed 2xx.
  	activityEvent := a.beginUpstreamActivityEvent(r, serverID, client, body)
  	confirmed := false
@@ -498,23 +505,23 @@ index c48c185..2a5437e 100644
  		// A preparation failure means the request never left the process, so the
  		// client gets the preparation status and no local progress is recorded for
  		// a play event that was never announced upstream.
-@@ -552,7 +553,8 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request,
+@@ -582,7 +583,8 @@ func (a *App) serveSessionProgressEvent(w http.ResponseWriter, r *http.Request,
  	// Statistics are bound to the account and receipt order at send time.
  	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
  	confirmed := false
--	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, event.Body); err != nil {
-+	upstreamBody := hillsClientSessionBody(event.Body, playbackEventProgress, client)
+-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, report); err != nil {
++	upstreamBody := hillsClientSessionBody(report, playbackEventProgress, client)
 +	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventProgress), nil, upstreamBody); err != nil {
  		// A preparation failure is the client's or the configuration's, and
  		// reporting it is what makes the failure visible instead of looking like a
  		// successful report.
-@@ -601,7 +603,8 @@ func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, e
+@@ -636,7 +638,8 @@ func (a *App) serveSessionStoppedEvent(w http.ResponseWriter, r *http.Request, e
+ 	if scope == sessionUnscoped {
+ 		upstreamKind = playbackEventProgress
  	}
- 	activityEvent := a.beginUpstreamActivityEvent(r, event.ServerID, client, event.Body)
- 	confirmed := false
--	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, event.Body); err != nil {
-+	upstreamBody := hillsClientSessionBody(event.Body, playbackEventStopped, client)
-+	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(playbackEventStopped), nil, upstreamBody); err != nil {
+-	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(upstreamKind), nil, report); err != nil {
++	upstreamBody := hillsClientSessionBody(report, upstreamKind, client)
++	if err := a.forwardNoContent(r, client, http.MethodPost, sessionEventUpstreamPath(upstreamKind), nil, upstreamBody); err != nil {
  		if status, ok := preparationErrorStatus(err); ok {
  			// The stop still has to release the concurrency unit and record the
  			// local progress: leaving them behind would strand a playback permit.
@@ -675,13 +682,15 @@ index 0000000..80c4bb7
 +}
 diff --git a/internal/backend/web_profile_test.go b/internal/backend/web_profile_test.go
 new file mode 100644
-index 0000000..5e4c8ee
+index 0000000..17a1719
 --- /dev/null
 +++ b/internal/backend/web_profile_test.go
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,248 @@
 +package backend
 +
 +import (
++	"net/http"
++	"net/http/httptest"
 +	"net/url"
 +	"strings"
 +	"testing"
@@ -886,5 +895,42 @@ index 0000000..5e4c8ee
 +	}
 +	if _, ok := body["RunTimeTicks"]; !ok {
 +		t.Fatalf("non-resident events must stay untouched: %v", body)
++	}
++}
++
++// The outbound identity projection and wire style rebuild the query identity
++// fields from headers; a resident Hills identity has no X-Emby-Language
++// header, so the Hills PlaybackInfo language must still reach the wire.
++func TestHillsPlaybackInfoQuerySurvivesOutboundStyle(t *testing.T) {
++	var got url.Values
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		got = r.URL.Query()
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{}`))
++	}))
++	defer srv.Close()
++	cfg := UpstreamConfig{ID: "srv1", Name: "Fixture", URL: srv.URL, SpoofClient: "resident"}
++	client := newUpstreamClient(Config{}, cfg, 0, nil)
++	client.residentIdentity = newResidentIdentitySnapshot(ResidentUA{Identity: UAIdentity{
++		Client: "Hills Windows", ClientVersion: "1.7.2",
++		DeviceName: "Win11", DeviceID: "dev-1",
++		UserAgent: "Hills Windows/1.7.2 (windows)",
++	}})
++	client.setOnline("up-token", "up-user-1")
++
++	body := browserWebBody()
++	body["UserId"] = "up-user-1"
++	query := url.Values{"UserId": {"up-user-1"}}
++	applyHillsWebNegotiation(body, query, client)
++	if _, err := client.RequestJSON(t.Context(), nil, NewClientIdentityService(), http.MethodPost, "/Items/item1/PlaybackInfo", query, body); err != nil {
++		t.Fatal(err)
++	}
++	for _, key := range []string{
++		"X-Emby-Client", "X-Emby-Client-Version", "X-Emby-Device-Id",
++		"X-Emby-Device-Name", "X-Emby-Language", "X-Emby-Authorization",
++	} {
++		if got.Get(key) == "" {
++			t.Fatalf("Hills PlaybackInfo query must keep %s on the wire: %v", key, got)
++		}
 +	}
 +}

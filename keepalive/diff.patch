@@ -1,9 +1,9 @@
 diff --git a/internal/backend/keepalive.go b/internal/backend/keepalive.go
 new file mode 100644
-index 0000000..8e8e3a2
+index 0000000..fb0874b
 --- /dev/null
 +++ b/internal/backend/keepalive.go
-@@ -0,0 +1,937 @@
+@@ -0,0 +1,929 @@
 +package backend
 +
 +import (
@@ -49,17 +49,13 @@ index 0000000..8e8e3a2
 +	keepaliveTickInterval          = 30 * time.Second
 +	keepaliveFirstProgressDelayMax = 3 * time.Second
 +	keepaliveMaxCandidates         = 5
-+	// keepaliveMediaAcceptEncoding is the Accept-Encoding a Hills media
-+	// request carries; the proxy media hop forwards it upstream (and onto
-+	// the external redirect), so keepalive fetches send it too.
-+	keepaliveMediaAcceptEncoding = "deflate, gzip, br, zstd"
 +	// Hills also opens most plays with a bounded probe of the first 16MiB
 +	// alongside the open-ended pull (10 of 11 captured sessions); the
-+	// probe carries its own Range/Accept-Encoding and is best-effort.
-+	keepaliveProbeRange          = "bytes=0-16777215"
-+	keepaliveProbeAcceptEncoding = "gzip, deflate"
-+	keepaliveProbeMaxBytes       = 16 << 20
-+	keepaliveProbeTimeout        = 30 * time.Second
++	// probe carries its own Range and is best-effort. Media requests take
++	// the outbound transport's identity encoding (ranges stay exact).
++	keepaliveProbeRange    = "bytes=0-16777215"
++	keepaliveProbeMaxBytes = 16 << 20
++	keepaliveProbeTimeout  = 30 * time.Second
 +)
 +
 +// Package-level knobs tests override; production reads the defaults.
@@ -798,7 +794,6 @@ index 0000000..8e8e3a2
 +	client.applyResidentIdentity(headers)
 +	headers = prepareOutboundHeaders(headers, nil, auth, authModeNormal)
 +	headers.Set("Range", "bytes=0-")
-+	headers.Set("Accept-Encoding", keepaliveMediaAcceptEncoding)
 +	httpClient := &http.Client{
 +		Transport:     client.diagnosticTransport(ctx, string(authModeNormal)),
 +		Timeout:       0,
@@ -815,7 +810,6 @@ index 0000000..8e8e3a2
 +			probed = true
 +			probeHeaders := cloneHeader(headers)
 +			probeHeaders.Set("Range", keepaliveProbeRange)
-+			probeHeaders.Set("Accept-Encoding", keepaliveProbeAcceptEncoding)
 +			keepaliveProbeFetch(ctx, httpClient, target, probeHeaders)
 +		}
 +		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -836,7 +830,7 @@ index 0000000..8e8e3a2
 +			continue
 +		}
 +		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-+			client.requestAuthRecovery()
++			client.requestAuthRecovery(auth)
 +		}
 +		return resp, nil
 +	}
@@ -879,14 +873,12 @@ index 0000000..8e8e3a2
 +	probeCtx, probeCancel := context.WithTimeout(ctx, keepaliveProbeTimeout)
 +	probeHeaders := cloneHeader(headers)
 +	probeHeaders.Set("Range", keepaliveProbeRange)
-+	probeHeaders.Set("Accept-Encoding", keepaliveProbeAcceptEncoding)
 +	if resp, err := client.doRequest(probeCtx, nil, http.MethodGet, streamPath, streamQuery, nil, probeHeaders, true); err == nil {
 +		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, keepaliveProbeMaxBytes+1))
 +		resp.Body.Close()
 +	}
 +	probeCancel()
 +	headers.Set("Range", "bytes=0-")
-+	headers.Set("Accept-Encoding", keepaliveMediaAcceptEncoding)
 +	return client.doRequest(ctx, nil, http.MethodGet, streamPath, streamQuery, nil, headers, true)
 +}
 +
@@ -943,7 +935,7 @@ index 0000000..8e8e3a2
 +}
 diff --git a/internal/backend/keepalive_test.go b/internal/backend/keepalive_test.go
 new file mode 100644
-index 0000000..b8374a0
+index 0000000..98b3947
 --- /dev/null
 +++ b/internal/backend/keepalive_test.go
 @@ -0,0 +1,486 @@
@@ -1265,8 +1257,8 @@ index 0000000..b8374a0
 +	if len(fake.mediaRanges) != 2 || fake.mediaRanges[0] != "bytes=0-16777215" || fake.mediaRanges[1] != "bytes=0-" {
 +		t.Fatalf("media ranges=%v, want the bounded probe then the open-ended pull", fake.mediaRanges)
 +	}
-+	if len(fake.mediaEncs) != 2 || fake.mediaEncs[0] != "gzip, deflate" || fake.mediaEncs[1] != "deflate, gzip, br, zstd" {
-+		t.Fatalf("media Accept-Encodings=%v, want probe then main Hills values", fake.mediaEncs)
++	if len(fake.mediaEncs) != 2 || fake.mediaEncs[0] != "identity" || fake.mediaEncs[1] != "identity" {
++		t.Fatalf("media Accept-Encodings=%v, want the outbound transport's exact-range identity encoding", fake.mediaEncs)
 +	}
 +	if fake.mediaRawQuery != "MediaSourceId=ms1&sig=keep-me&exp=9999999999" {
 +		t.Fatalf("media URL must be fetched byte-for-byte as issued (signed URLs break when rewritten): %q", fake.mediaRawQuery)
@@ -1433,11 +1425,53 @@ index 0000000..b8374a0
 +		t.Fatalf("qualified/activity timestamps must be recorded: %+v", summary)
 +	}
 +}
+diff --git a/internal/backend/outbound_client_identity.go b/internal/backend/outbound_client_identity.go
+index 2195224..eed8915 100644
+--- a/internal/backend/outbound_client_identity.go
++++ b/internal/backend/outbound_client_identity.go
+@@ -69,7 +69,16 @@ func (p outboundClientProjection) field(key string, value any) (string, bool) {
+ 		return p.wire.field(key, value)
+ 	}
+ 	if name := outboundClientField(key); name != "" {
+-		return p.headers.Get(name), true
++		if value := p.headers.Get(name); value != "" {
++			return value, true
++		}
++		// Resident and custom identities carry no X-Emby-Language header;
++		// keep the caller's language (the Hills-shaped playback query sets
++		// it) instead of stripping the parameter.
++		if name == "X-Emby-Language" {
++			return "", false
++		}
++		return "", true
+ 	}
+ 	switch strings.ToLower(strings.TrimSpace(key)) {
+ 	case "pushtoken", "pushtokentype", "appid", "iconurl", "appstoreurl", "referer", "origin", "cookie", "x-forwarded-for", "x-real-ip", "accept-encoding":
+diff --git a/internal/backend/outbound_style.go b/internal/backend/outbound_style.go
+index a472bc3..f876691 100644
+--- a/internal/backend/outbound_style.go
++++ b/internal/backend/outbound_style.go
+@@ -216,7 +216,14 @@ func (s *outboundStyle) queryFields(source http.Header, target url.URL) []outbou
+ 		names = append(names, "X-Emby-Token")
+ 	}
+ 	for _, name := range names {
+-		if value := source.Get(name); value != "" {
++		value := source.Get(name)
++		if value == "" && name == "X-Emby-Language" {
++			// Resident and custom identities carry no X-Emby-Language header;
++			// keep the language the request (or the Hills-shaped playback
++			// query) already set instead of dropping the parameter.
++			value = target.Query().Get(name)
++		}
++		if value != "" {
+ 			fields = append(fields, outboundQueryField{name, value})
+ 		}
+ 	}
 diff --git a/internal/backend/server.go b/internal/backend/server.go
-index d7c45ac..d03de13 100644
+index 61052b0..7bfbc8a 100644
 --- a/internal/backend/server.go
 +++ b/internal/backend/server.go
-@@ -153,6 +153,14 @@ type App struct {
+@@ -156,6 +156,14 @@ type App struct {
  	evictCtx    context.Context
  	evictCancel context.CancelFunc
  	evictWG     sync.WaitGroup
@@ -1452,7 +1486,7 @@ index d7c45ac..d03de13 100644
  }
  
  func NewApp() (*App, error) {
-@@ -273,6 +281,7 @@ func NewApp() (*App, error) {
+@@ -280,6 +288,7 @@ func NewApp() (*App, error) {
  	uaJobsCtx, uaJobsCancel := context.WithCancel(context.Background())
  	bgWorkCtx, bgWorkCancel := context.WithCancel(context.Background())
  	evictCtx, evictCancel := context.WithCancel(context.Background())
@@ -1460,7 +1494,7 @@ index d7c45ac..d03de13 100644
  
  	app := &App{
  		metrics:              appMetrics{startedAt: time.Now()},
-@@ -310,6 +319,9 @@ func NewApp() (*App, error) {
+@@ -317,6 +326,9 @@ func NewApp() (*App, error) {
  		bgWorkCancel:  bgWorkCancel,
  		evictCtx:      evictCtx,
  		evictCancel:   evictCancel,
@@ -1470,7 +1504,7 @@ index d7c45ac..d03de13 100644
  	}
  	app.initResourceLimits(profile)
  	if app.Backup, err = newBackupService(app, cfg.DataDir); err != nil {
-@@ -393,6 +405,10 @@ func (a *App) closeAll() error {
+@@ -400,6 +412,10 @@ func (a *App) closeAll() error {
  		a.evictCancel()
  	}
  	a.evictWG.Wait()
@@ -1481,7 +1515,7 @@ index d7c45ac..d03de13 100644
  	if a.bgWorkCancel != nil {
  		a.bgWorkCancel()
  	}
-@@ -574,6 +590,15 @@ func (a *App) Run() error {
+@@ -581,6 +597,15 @@ func (a *App) Run() error {
  		}
  	}()
  
@@ -1497,7 +1531,7 @@ index d7c45ac..d03de13 100644
  	a.Backup.runSchedule()
  
  	// Graceful shutdown on SIGINT/SIGTERM or a restart from the admin panel.
-@@ -585,6 +610,9 @@ func (a *App) Run() error {
+@@ -592,6 +617,9 @@ func (a *App) Run() error {
  		if a.evictCancel != nil {
  			a.evictCancel()
  		}
@@ -1521,15 +1555,15 @@ index a364aeb..1be2ad3 100644
    // --- generic helpers -----------------------------------------------------
  
 diff --git a/public/admin.html b/public/admin.html
-index 499717d..b496d68 100644
+index c1b7ca6..71b7c59 100644
 --- a/public/admin.html
 +++ b/public/admin.html
-@@ -1101,7 +1101,7 @@
-           <div v-for="line in activityDetail" :key="line.label"><span class="text-slate-400">{{ line.label }}：</span><span :title="line.title">{{ line.value }}</span></div>
+@@ -1243,7 +1243,7 @@
+           <div v-for="line in activityDetail" :key="line.label"><span class="text-slate-500">{{ line.label }}：</span><span :title="line.title">{{ line.value }}</span></div>
          </div>
-         <div class="space-y-2">
--          <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="activityDialog.form.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"> 启用保活提醒（默认关闭）</label>
-+          <label class="flex items-center space-x-2 text-sm"><input type="checkbox" v-model="activityDialog.form.enabled" class="w-4 h-4 rounded border-slate-300 text-blue-600"> 启用保活提醒/自动保活（默认关闭）</label>
-           <div class="flex items-center space-x-2 text-sm">
-             <span class="text-slate-500">周期</span>
-             <input type="number" v-model="activityDialog.form.intervalValue" min="1" :max="activityDialog.form.intervalUnit === 'months' ? 120 : 3650" class="w-16 px-2 py-1 border rounded-lg outline-none">
+         <div class="space-y-4">
+-          <label class="check"><input type="checkbox" v-model="activityDialog.form.enabled"> 启用保活提醒（默认关闭）</label>
++          <label class="check"><input type="checkbox" v-model="activityDialog.form.enabled"> 启用保活提醒/自动保活（默认关闭）</label>
+           <div>
+             <label for="activity-interval" class="field-label">周期</label>
+             <div class="flex gap-2">
